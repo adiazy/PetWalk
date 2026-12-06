@@ -786,12 +786,35 @@ private fun RulesScreen(state: UiState, vm: MainViewModel) {
 
 // ------------------------------------------------------------------ Sender report
 
+private data class SpamAsk(val match: SpamMatch, val pattern: String, val example: String, val count: Int)
+
 @Composable
 private fun ReportScreen(state: UiState, vm: MainViewModel) {
     val r = state.report
     val ctx = androidx.compose.ui.platform.LocalContext.current
     var expanded by remember { mutableStateOf<String?>(null) }
     var query by remember { mutableStateOf("") }
+    var ask by remember { mutableStateOf<SpamAsk?>(null) }
+    ask?.let { a ->
+        AlertDialog(
+            onDismissRequest = { ask = null },
+            title = { Text("Move to Spam?") },
+            text = {
+                Text(
+                    "Moves all ${a.count} inbox email" + (if (a.count == 1) "" else "s") +
+                        " from ${a.pattern} to Spam, in every account, and blocks " +
+                        (if (a.match == SpamMatch.DOMAIN) "the whole domain" else "this sender") +
+                        " from now on. You can still find them in each account's Spam folder."
+                )
+            },
+            confirmButton = {
+                Button(onClick = { vm.spamFromReport(a.match, a.pattern, a.example, a.count); ask = null }) {
+                    Text("Move to Spam")
+                }
+            },
+            dismissButton = { TextButton(onClick = { ask = null }) { Text("Cancel") } }
+        )
+    }
     if (r == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Button(onClick = vm::startReport) { Text("Build sender report") }
@@ -824,8 +847,14 @@ private fun ReportScreen(state: UiState, vm: MainViewModel) {
                     singleLine = true, modifier = Modifier.fillMaxWidth()
                 )
             }
+            r.busy?.let { b ->
+                Spacer(Modifier.height(6.dp))
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text(b, style = MaterialTheme.typography.bodySmall)
+            }
             r.errors.forEach { Text(it, color = Color(0xFFD32F2F), style = MaterialTheme.typography.bodySmall) }
         }
+        val idle = r.busy == null && !r.scanning
         LazyColumn(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(rows, key = { it.domain }) { row ->
                 val open = expanded == row.domain
@@ -857,11 +886,17 @@ private fun ReportScreen(state: UiState, vm: MainViewModel) {
                         }
                         if (open) {
                             Spacer(Modifier.height(8.dp))
-                            if (!blocked && row.domain !in SpamList.freeProviders && row.domain != "(no domain)") {
-                                OutlinedButton(onClick = {
-                                    vm.blockFromReport(SpamMatch.DOMAIN, row.domain,
-                                        row.addresses.firstOrNull()?.latestSubject.orEmpty(), row.total)
-                                }) { Text("Block whole domain") }
+                            if (row.domain !in SpamList.freeProviders && row.domain != "(no domain)") {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(enabled = idle, onClick = {
+                                        ask = SpamAsk(SpamMatch.DOMAIN, row.domain,
+                                            row.addresses.firstOrNull()?.latestSubject.orEmpty(), row.total)
+                                    }) { Text("Spam all ${row.total}") }
+                                    if (!blocked) OutlinedButton(enabled = idle, onClick = {
+                                        vm.blockFromReport(SpamMatch.DOMAIN, row.domain,
+                                            row.addresses.firstOrNull()?.latestSubject.orEmpty(), row.total)
+                                    }) { Text("Only block domain") }
+                                }
                             }
                             row.addresses.forEach { a ->
                                 val aBlocked = blocked || vm.isBlockedAddress(a.address)
@@ -877,10 +912,13 @@ private fun ReportScreen(state: UiState, vm: MainViewModel) {
                                             color = MaterialTheme.colorScheme.outline, maxLines = 1, overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    if (aBlocked) Text("Blocked", style = MaterialTheme.typography.labelSmall, color = Color(0xFFD32F2F))
-                                    else TextButton(onClick = {
+                                    if (aBlocked) Text("Blocked ", style = MaterialTheme.typography.labelSmall, color = Color(0xFFD32F2F))
+                                    else TextButton(enabled = idle, onClick = {
                                         vm.blockFromReport(SpamMatch.ADDRESS, a.address, a.latestSubject, a.count)
                                     }) { Text("Block") }
+                                    TextButton(enabled = idle, onClick = {
+                                        ask = SpamAsk(SpamMatch.ADDRESS, a.address, a.latestSubject, a.count)
+                                    }) { Text("Spam", color = Color(0xFFD32F2F)) }
                                 }
                             }
                         }

@@ -56,7 +56,8 @@ data class ReportState(
     val progress: String = "",
     val rows: List<DomainRow> = emptyList(),
     val totalEmails: Int = 0,
-    val errors: List<String> = emptyList()
+    val errors: List<String> = emptyList(),
+    val busy: String? = null              // "Moving emails from x.com to Spam…"
 )
 
 enum class ComposeMode(val title: String) { REPLY("Reply"), REPLY_ALL("Reply all"), FORWARD("Forward") }
@@ -725,6 +726,70 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         return sb.toString()
+    }
+
+
+    /**
+     * From the sender report: block this domain/address AND move every inbox email from it to Spam
+     * (all accounts). The report's counts are updated afterwards.
+     */
+    fun spamFromReport(match: SpamMatch, pattern: String, example: String, count: Int) {
+        if (_state.value.report?.busy != null) return
+        blockFromReport(match, pattern, example, count)
+        val entry = spamList.firstOrNull { it.match == match && it.pattern.equals(pattern, true) } ?: return
+        val accounts = _state.value.accounts
+        _state.update { st -> st.copy(report = st.report?.copy(busy = "Moving emails from $pattern to Spam…")) }
+        viewModelScope.launch {
+            var moved = 0
+            val errors = mutableListOf<String>()
+            val probe = listOf(entry.copy(block = true))
+            for (acct in accounts) {
+                try {
+                    val secret = secretFor(acct)
+                    val n = withContext(Dispatchers.IO) {
+                        val hits = MailFetcher.scanInboxForSpam(acct, secret, probe) { _, _ -> }
+                        hits.forEach { h -> cache.remove("${acct.id}:${h.uid}") }
+                        MailFetcher.bulkMoveToSpam(acct, secret, hits.map { it.uid }) { done, total ->
+                            _state.update { st -> st.copy(report = st.report?.copy(
+                                busy = "Moving emails from $pattern to Spam… ${acct.email}: $done of $total")) }
+                        }
+                    }
+                    moved += n
+                } catch (e: Exception) {
+                    errors += "${acct.email}: ${e.message}"
+                }
+            }
+            val i = spamList.indexOfFirst { it.id == entry.id }
+            if (i >= 0) spamList[i] = spamList[i].copy(timesSeen = spamList[i].timesSeen + moved, lastSeen = SpamList.today())
+            saveSpam()
+            withContext(Dispatchers.IO) { store.saveCache(cache.values) }
+
+            _state.update { st ->
+                val r = st.report ?: return@update st.copy(emails = sorted(cache.values))
+                val p = pattern.lowercase()
+                val rows = r.rows.mapNotNull { row ->
+                    when (match) {
+                        SpamMatch.DOMAIN ->
+                            if (row.domain == p || row.domain.endsWith(".$p")) null else row
+                        SpamMatch.ADDRESS -> {
+                            val gone = row.addresses.filter { it.address == p }
+                            if (gone.isEmpty()) row else {
+                                val left = row.addresses.filter { it.address != p }
+                                if (left.isEmpty()) null
+                                else row.copy(total = row.total - gone.sumOf { it.count }, addresses = left)
+                            }
+                        }
+                        else -> row
+                    }
+                }.sortedWith(compareByDescending<DomainRow> { it.total }.thenBy { it.domain })
+                st.copy(
+                    emails = sorted(cache.values),
+                    report = r.copy(rows = rows, totalEmails = rows.sumOf { it.total }, busy = null,
+                        errors = r.errors + errors)
+                )
+            }
+            _messages.tryEmit("Moved $moved emails from $pattern to Spam · blocked from now on")
+        }
     }
 
     /** Is this domain / address already caught by an active spam-list entry? */
