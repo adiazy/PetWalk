@@ -40,8 +40,7 @@ class SecureStore(context: Context) {
         azureClientId = prefs.getString("azureClientId", "") ?: "",
         maxPerAccount = prefs.getInt("perAccount", 200),
         autoLearn = prefs.getBoolean("autoLearn", true),
-        learnAfter = prefs.getInt("learnAfter", 2),
-        spamListUrl = prefs.getString("spamListUrl", SpamList.DEFAULT_URL) ?: SpamList.DEFAULT_URL
+        learnAfter = prefs.getInt("learnAfter", 2)
     )
 
     fun saveSettings(s: AppSettings) {
@@ -52,7 +51,6 @@ class SecureStore(context: Context) {
             .putInt("perAccount", s.maxPerAccount)
             .putBoolean("autoLearn", s.autoLearn)
             .putInt("learnAfter", s.learnAfter)
-            .putString("spamListUrl", s.spamListUrl.trim())
             .apply()
     }
 
@@ -85,9 +83,22 @@ class SecureStore(context: Context) {
         prefs.edit().putString("rules", arr.toString()).apply()
     }
 
-    // ---- Last good copy of the spam list (used if the sheet can't be downloaded) ----
-    fun loadSpamCsv(): String = prefs.getString("spamCsv", "") ?: ""
-    fun saveSpamCsv(csv: String) = prefs.edit().putString("spamCsv", csv).apply()
+    // ---- Spam list (on the phone only). First run loads the entries that were in the sheet. ----
+    fun loadSpamList(): List<SpamEntry> {
+        if (!prefs.getBoolean("spamSeeded", false)) {
+            saveSpamList(SpamList.seed)
+            prefs.edit().putBoolean("spamSeeded", true).remove("spamCsv").remove("spamListUrl").apply()
+            return SpamList.seed
+        }
+        val arr = JSONArray(prefs.getString("spamList", "[]") ?: "[]")
+        return (0 until arr.length()).mapNotNull { runCatching { SpamEntry.fromJson(arr.getJSONObject(it)) }.getOrNull() }
+    }
+
+    fun saveSpamList(list: List<SpamEntry>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        prefs.edit().putString("spamList", arr.toString()).apply()
+    }
 
     fun lastRefresh(): Long = prefs.getLong("lastRefresh", 0L)
 }

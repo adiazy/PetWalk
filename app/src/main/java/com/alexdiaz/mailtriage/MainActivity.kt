@@ -55,7 +55,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Screen { INBOX, ACCOUNTS, SETTINGS, RULES }
+private enum class Screen { INBOX, ACCOUNTS, SETTINGS, RULES, SPAM }
 
 @Composable
 private fun App(vm: MainViewModel = viewModel()) {
@@ -68,7 +68,7 @@ private fun App(vm: MainViewModel = viewModel()) {
 
     BackHandler(enabled = reader != null) { vm.closeReader() }
     BackHandler(enabled = reader == null && screen != Screen.INBOX) {
-        screen = if (screen == Screen.RULES) Screen.SETTINGS else Screen.INBOX
+        screen = if (screen == Screen.RULES || screen == Screen.SPAM) Screen.SETTINGS else Screen.INBOX
     }
 
     val onArchive: (TriagedEmail) -> Unit = { e ->
@@ -113,6 +113,27 @@ private fun App(vm: MainViewModel = viewModel()) {
             if (r == SnackbarResult.ActionPerformed) vm.undoDelete(e.key)
         }
     }
+    var spamFor by remember { mutableStateOf<TriagedEmail?>(null) }
+    val onSpam: (TriagedEmail) -> Unit = { e -> spamFor = e }
+    spamFor?.let { e ->
+        SpamChoiceDialog(
+            e = e,
+            onConfirm = { entry ->
+                spamFor = null
+                vm.markSpam(e, entry)
+                scope.launch {
+                    snackbar.currentSnackbarData?.dismiss()
+                    val r = snackbar.showSnackbar(
+                        message = if (entry == null) "Moved to Spam" else "Moved to Spam · ${entry.pattern} blocked",
+                        actionLabel = "Undo", duration = SnackbarDuration.Short
+                    )
+                    if (r == SnackbarResult.ActionPerformed) vm.undoSpam(e.key)
+                }
+            },
+            onDismiss = { spamFor = null }
+        )
+    }
+
     var showMove by remember { mutableStateOf(false) }
     if (reader == null) showMove = false
     if (showMove && reader != null) {
@@ -135,6 +156,7 @@ private fun App(vm: MainViewModel = viewModel()) {
                             Screen.ACCOUNTS -> "Accounts"
                             Screen.SETTINGS -> "Settings"
                             Screen.RULES -> "Learned rules"
+                            Screen.SPAM -> "Spam list"
                         }
                     )
                 },
@@ -145,6 +167,7 @@ private fun App(vm: MainViewModel = viewModel()) {
                 actions = {
                     if (reader != null) {
                         TextButton(onClick = { vm.loadFolders(); showMove = true }) { Text("Move") }
+                        TextButton(onClick = { onSpam(reader.email) }) { Text("Spam") }
                         TextButton(onClick = { onArchive(reader.email) }) { Text("Archive") }
                         TextButton(onClick = { onDelete(reader.email) }) { Text("Delete") }
                     } else if (screen == Screen.INBOX) {
@@ -158,10 +181,12 @@ private fun App(vm: MainViewModel = viewModel()) {
         Box(Modifier.padding(pad).fillMaxSize()) {
             if (reader != null) ReaderScreen(reader, vm, accountColor(state.accounts, reader.email.key))
             else when (screen) {
-                Screen.INBOX -> InboxScreen(state, vm, onDelete, onArchive)
+                Screen.INBOX -> InboxScreen(state, vm, onDelete, onArchive, onSpam)
                 Screen.ACCOUNTS -> AccountsScreen(state, vm)
-                Screen.SETTINGS -> SettingsScreen(state, vm, onOpenRules = { screen = Screen.RULES })
+                Screen.SETTINGS -> SettingsScreen(state, vm,
+                    onOpenRules = { screen = Screen.RULES }, onOpenSpam = { screen = Screen.SPAM })
                 Screen.RULES -> RulesScreen(state, vm)
+                Screen.SPAM -> SpamListScreen(state, vm)
             }
         }
     }
@@ -172,7 +197,8 @@ private fun App(vm: MainViewModel = viewModel()) {
 @Composable
 private fun InboxScreen(
     state: UiState, vm: MainViewModel,
-    onDelete: (TriagedEmail) -> Unit, onArchive: (TriagedEmail) -> Unit
+    onDelete: (TriagedEmail) -> Unit, onArchive: (TriagedEmail) -> Unit,
+    onSpam: (TriagedEmail) -> Unit
 ) {
     var tab by remember { mutableIntStateOf(0) }
     var unreadOnly by remember { mutableStateOf(false) }
@@ -267,7 +293,7 @@ private fun InboxScreen(
                 contentPadding = PaddingValues(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(shown, key = { it.key }) { email -> SwipeActions(email, onDelete, onArchive) { EmailCard(email, vm, accountColor(state.accounts, email.key), onArchive, onExpand) } }
+                items(shown, key = { it.key }) { email -> SwipeActions(email, onDelete, onArchive) { EmailCard(email, vm, accountColor(state.accounts, email.key), onArchive, onExpand, onSpam) } }
             }
         }
     }
@@ -288,7 +314,8 @@ private fun priorityColor(p: Int) = when (p) {
 @Composable
 private fun EmailCard(
     e: TriagedEmail, vm: MainViewModel, acctColor: Color,
-    onArchive: (TriagedEmail) -> Unit, onExpand: (TriagedEmail) -> Unit
+    onArchive: (TriagedEmail) -> Unit, onExpand: (TriagedEmail) -> Unit,
+    onSpam: (TriagedEmail) -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
     Card(Modifier.fillMaxWidth().clickable {
@@ -340,6 +367,7 @@ private fun EmailCard(
                 ) {
                     Button(onClick = { vm.openEmail(e) }) { Text("Open") }
                     FilledTonalButton(onClick = { onArchive(e) }) { Text("Archive") }
+                    OutlinedButton(onClick = { onSpam(e) }) { Text("Spam") }
                     Category.entries.filter { it != e.category }.forEach { c ->
                         AssistChip(
                             onClick = { vm.recategorize(e, c) },
@@ -688,17 +716,183 @@ private fun RulesScreen(state: UiState, vm: MainViewModel) {
     }
 }
 
+// ------------------------------------------------------------------ Spam
+
+/** Spam button: choose what else to block besides moving this email. */
+@Composable
+private fun SpamChoiceDialog(e: TriagedEmail, onConfirm: (SpamEntry?) -> Unit, onDismiss: () -> Unit) {
+    val addr = remember(e.key) { SpamList.addressEntry(e) }
+    val dom = remember(e.key) { SpamList.domainEntry(e) }
+    var choice by remember(e.key) { mutableIntStateOf(0) }   // 0 address, 1 domain, 2 only this email
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Move to Spam") },
+        text = {
+            Column {
+                Text(e.from, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(8.dp))
+                SpamOption(choice == 0, { choice = 0 }, "Block this sender", addr.pattern)
+                if (dom != null) SpamOption(choice == 1, { choice = 1 }, "Block the whole domain", "everything from ${dom.pattern}")
+                SpamOption(choice == 2, { choice = 2 }, "Only this email", "don't add anything to the spam list")
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                onConfirm(when (choice) { 0 -> addr; 1 -> dom; else -> null })
+            }) { Text("Move to Spam") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun SpamOption(selected: Boolean, onClick: () -> Unit, title: String, sub: String) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        RadioButton(selected = selected, onClick = onClick)
+        Column {
+            Text(title)
+            Text(sub, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+        }
+    }
+}
+
+@Composable
+private fun SpamListScreen(state: UiState, vm: MainViewModel) {
+    var query by remember { mutableStateOf("") }
+    var editing by remember { mutableStateOf<SpamEntry?>(null) }
+    var adding by remember { mutableStateOf(false) }
+    val q = query.trim().lowercase()
+    val shown = state.spamList.filter {
+        q.isEmpty() || it.pattern.lowercase().contains(q) || it.example.lowercase().contains(q)
+    }
+
+    if (adding || editing != null) {
+        SpamEntryDialog(
+            initial = editing,
+            onSave = { vm.upsertSpamEntry(it); adding = false; editing = null },
+            onDismiss = { adding = false; editing = null }
+        )
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = query, onValueChange = { query = it }, label = { Text("Search") },
+                singleLine = true, modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = { adding = true }) { Text("Add") }
+        }
+        Text(
+            "${state.spamList.count { it.block }} active · ${state.spamList.count { !it.block }} off. " +
+                "Switched-off entries are kept so you remember you allowed them.",
+            style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 16.dp)
+        )
+        LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(shown, key = { it.id }) { en ->
+                Card(Modifier.fillMaxWidth().clickable { editing = en }) {
+                    Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(en.pattern, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                color = if (en.block) Color.Unspecified else MaterialTheme.colorScheme.outline)
+                            Text(en.match.label, style = MaterialTheme.typography.labelSmall)
+                            if (en.example.isNotBlank()) Text(
+                                "e.g. " + en.example, style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                listOfNotNull(
+                                    if (en.timesSeen > 0) "caught ${en.timesSeen}×" else null,
+                                    en.lastSeen.ifBlank { null }?.let { "last $it" },
+                                    en.source.ifBlank { null }
+                                ).joinToString(" · "),
+                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                        Switch(checked = en.block, onCheckedChange = { vm.toggleSpamEntry(en.id) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpamEntryDialog(initial: SpamEntry?, onSave: (SpamEntry) -> Unit, onDismiss: () -> Unit, vm: MainViewModel = viewModel()) {
+    var match by remember { mutableStateOf(initial?.match ?: SpamMatch.ADDRESS) }
+    var pattern by remember { mutableStateOf(initial?.pattern ?: "") }
+    var block by remember { mutableStateOf(initial?.block ?: true) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (initial == null) "Add to spam list" else "Edit entry") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SpamMatch.entries.forEach { m ->
+                        FilterChip(selected = match == m, onClick = { match = m }, label = { Text(m.label) })
+                    }
+                }
+                OutlinedTextField(
+                    value = pattern, onValueChange = { pattern = it }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = {
+                        Text(when (match) {
+                            SpamMatch.DOMAIN -> "Domain, e.g. deals.example.com"
+                            SpamMatch.ADDRESS -> "Email address"
+                            SpamMatch.NAME -> "Text in the sender's name"
+                            SpamMatch.SUBJECT -> "Text in the subject"
+                        })
+                    }
+                )
+                if (match == SpamMatch.DOMAIN && pattern.trim().lowercase() in SpamList.freeProviders) {
+                    Text(
+                        "That would block everyone on ${pattern.trim()}. Block a single address instead.",
+                        color = Color(0xFFD32F2F), style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Block", modifier = Modifier.weight(1f))
+                    Switch(checked = block, onCheckedChange = { block = it })
+                }
+                if (initial != null) {
+                    TextButton(onClick = { vm.deleteSpamEntry(initial.id); onDismiss() }) {
+                        Text("Delete entry", color = Color(0xFFD32F2F))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            val clean = pattern.trim()
+            val bad = clean.isEmpty() || (match == SpamMatch.DOMAIN && clean.lowercase() in SpamList.freeProviders)
+            Button(enabled = !bad, onClick = {
+                onSave(
+                    (initial ?: SpamEntry(match = match, pattern = clean, source = "Added by you", lastSeen = ""))
+                        .copy(match = match, pattern = clean.removePrefix("@"), block = block)
+                )
+            }) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
 // ------------------------------------------------------------------ Settings
 
 @Composable
-private fun SettingsScreen(state: UiState, vm: MainViewModel, onOpenRules: () -> Unit) {
+private fun SettingsScreen(
+    state: UiState, vm: MainViewModel, onOpenRules: () -> Unit, onOpenSpam: () -> Unit
+) {
     var key by remember(state.settings) { mutableStateOf(state.settings.claudeApiKey) }
     var model by remember(state.settings) { mutableStateOf(state.settings.claudeModel) }
     var clientId by remember(state.settings) { mutableStateOf(state.settings.azureClientId) }
     var max by remember(state.settings) { mutableStateOf(state.settings.maxPerAccount.toString()) }
     var autoLearn by remember(state.settings) { mutableStateOf(state.settings.autoLearn) }
     var learnAfter by remember(state.settings) { mutableStateOf(state.settings.learnAfter.toString()) }
-    var spamUrl by remember(state.settings) { mutableStateOf(state.settings.spamListUrl) }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -740,8 +934,7 @@ private fun SettingsScreen(state: UiState, vm: MainViewModel, onOpenRules: () ->
                     azureClientId = clientId,
                     maxPerAccount = max.toIntOrNull()?.coerceIn(10, 1000) ?: 200,
                     autoLearn = autoLearn,
-                    learnAfter = learnAfter.toIntOrNull()?.coerceIn(1, 10) ?: 2,
-                    spamListUrl = spamUrl
+                    learnAfter = learnAfter.toIntOrNull()?.coerceIn(1, 10) ?: 2
                 )
             )
         }) { Text("Save") }
@@ -749,20 +942,12 @@ private fun SettingsScreen(state: UiState, vm: MainViewModel, onOpenRules: () ->
         HorizontalDivider()
         Text("Spam list", style = MaterialTheme.typography.titleMedium)
         Text(
-            "Emails matching a row with Block = TRUE in your Google Sheet \"Mail Triage – Spam Sender List\" " +
-                "go to that account's Spam folder on every Refresh, with an Undo bar. " +
-                "Edit the sheet to add or unblock senders. Clear this link to turn the spam list off.",
+            "Emails matching an active entry go to that account's Spam folder on every Refresh. " +
+                "Use the Spam button on an email to add its sender here.",
             style = MaterialTheme.typography.bodySmall
         )
-        OutlinedTextField(
-            value = spamUrl, onValueChange = { spamUrl = it }, label = { Text("Spam list link (CSV)") },
-            singleLine = true, modifier = Modifier.fillMaxWidth()
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { spamUrl = SpamList.DEFAULT_URL }) { Text("Reset link") }
-            Button(onClick = {
-                vm.saveSettings(state.settings.copy(spamListUrl = spamUrl))
-            }) { Text("Save link") }
+        OutlinedButton(onClick = onOpenSpam) {
+            Text("Edit spam list (${state.spamList.count { it.block }} active of ${state.spamList.size})")
         }
 
         HorizontalDivider()

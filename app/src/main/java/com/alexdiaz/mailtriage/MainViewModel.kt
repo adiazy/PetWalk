@@ -35,7 +35,8 @@ data class UiState(
     val status: String = "",
     val lastRefresh: Long = 0L,
     val reader: ReaderState? = null,
-    val rules: List<LearnedRule> = emptyList()
+    val rules: List<LearnedRule> = emptyList(),
+    val spamList: List<SpamEntry> = emptyList()
 )
 
 /** Emails the app handled on its own during a refresh (shown with an Undo bar). */
@@ -50,6 +51,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Emails currently in the inbox, keyed for de-duplication. */
     private var cache: MutableMap<String, TriagedEmail> = mutableMapOf()
 
+    /** Your spam list (on the phone). */
+    private var spamList: MutableList<SpamEntry> = mutableListOf()
+
     /** Learned rules keyed by sender|subject-pattern. */
     private var rules: MutableMap<String, LearnedRule> = mutableMapOf()
 
@@ -60,6 +64,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             cache = store.loadCache().toMutableMap()
             rules = store.loadRules().toMutableMap()
+            spamList = store.loadSpamList().toMutableList()
             var accts = store.loadAccounts()
             if (accts.any { it.color == 0L }) {           // give existing accounts a color once
                 val used = mutableListOf<Long>()
@@ -76,7 +81,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     settings = store.loadSettings(),
                     emails = sorted(cache.values),
                     lastRefresh = store.lastRefresh(),
-                    rules = sortedRules()
+                    rules = sortedRules(),
+                    spamList = spamList.toList()
                 )
             }
         }
@@ -215,7 +221,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 withContext(Dispatchers.IO) { store.saveCache(cache.values) }
-                if (auto) markApplied(e) else learn(e, action, folder = folder)
+                if (auto) markApplied(e) else if (action != RuleAction.SPAM) learn(e, action, folder = folder)
             } catch (ex: Exception) {
                 cache[e.key] = e   // put it back so nothing silently disappears
                 _state.update {
@@ -349,16 +355,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (updatedAccounts != accounts) saveAccounts(updatedAccounts)
 
             // Only send emails we haven't seen before to Claude.
-            // Your spam list (Google Sheet): matching emails go to that account's Spam folder.
-            val spamEntries = withContext(Dispatchers.IO) { loadSpamList(settings, errors) }
+            // Your spam list: matching emails go to that account's Spam folder.
             val spamOut = mutableListOf<TriagedEmail>()
-            if (spamEntries.isNotEmpty()) {
-                fetched.filter { it.key !in pendingDeletes }.forEach { f ->
-                    if (SpamList.match(spamEntries, f.from, f.subject) != null) {
-                        spamOut += cache.remove(f.key) ?: Rules.classify(f)
-                    }
+            fetched.filter { it.key !in pendingDeletes }.forEach { f ->
+                val hit = SpamList.match(spamList, f.from, f.subject)
+                if (hit != null) {
+                    spamOut += cache.remove(f.key) ?: Rules.classify(f)
+                    bumpSpam(hit, f.subject)
                 }
             }
+            if (spamOut.isNotEmpty()) saveSpam()
             val spamKeys = spamOut.map { it.key }.toSet()
 
             // Keep read/unread in sync for emails we already have.
@@ -455,18 +461,71 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         learn(email, RuleAction.CATEGORY, category = category)
     }
 
-    // ---------- Spam list ----------
-    /** Downloads the sheet (keeping a copy); falls back to the last copy if it can't. */
-    private fun loadSpamList(settings: AppSettings, errors: MutableList<String>): List<BlockEntry> {
-        if (settings.spamListUrl.isBlank()) return emptyList()
-        val csv = try {
-            SpamList.download(settings.spamListUrl).also { store.saveSpamCsv(it) }
-        } catch (e: Exception) {
-            val last = store.loadSpamCsv()
-            errors += "Spam list: ${e.message}" + if (last.isNotBlank()) " (used the last copy)" else ""
-            last
+    // ---------- Spam list (on the phone) ----------
+    private fun saveSpam() {
+        val snapshot = spamList.toList()
+        viewModelScope.launch(Dispatchers.IO) { store.saveSpamList(snapshot) }
+        _state.update { it.copy(spamList = snapshot) }
+    }
+
+    /** Adds a new entry, or replaces the one with the same id. */
+    fun upsertSpamEntry(entry: SpamEntry) {
+        val i = spamList.indexOfFirst { it.id == entry.id }
+        if (i >= 0) spamList[i] = entry else spamList.add(0, entry)
+        saveSpam()
+    }
+
+    fun deleteSpamEntry(id: String) {
+        if (spamList.removeAll { it.id == id }) saveSpam()
+    }
+
+    fun toggleSpamEntry(id: String) {
+        val i = spamList.indexOfFirst { it.id == id }
+        if (i >= 0) { spamList[i] = spamList[i].copy(block = !spamList[i].block); saveSpam() }
+    }
+
+    /**
+     * Spam button: moves the email to Spam and, if [entry] is given, adds it to your list
+     * (or switches on an existing entry for the same thing). Undo reverses both.
+     */
+    fun markSpam(e: TriagedEmail, entry: SpamEntry?) {
+        if (entry != null) {
+            val existing = spamList.firstOrNull {
+                it.match == entry.match && it.pattern.equals(entry.pattern, ignoreCase = true)
+            }
+            if (existing != null) {
+                if (!existing.block) {
+                    pendingSpamEntries[e.key] = existing          // undo switches it back off
+                    upsertSpamEntry(existing.copy(block = true))
+                }
+            } else {
+                pendingSpamEntries[e.key] = null                   // undo removes it
+                pendingSpamIds[e.key] = entry.id
+                upsertSpamEntry(entry)
+            }
         }
-        return SpamList.parse(csv)
+        moveOut(e, RuleAction.SPAM)
+    }
+
+    private val pendingSpamEntries = mutableMapOf<String, SpamEntry?>()
+    private val pendingSpamIds = mutableMapOf<String, String>()
+
+    fun undoSpam(key: String) {
+        undoDelete(key)
+        if (pendingSpamEntries.containsKey(key)) {
+            val before = pendingSpamEntries.remove(key)
+            val addedId = pendingSpamIds.remove(key)
+            if (before != null) upsertSpamEntry(before)
+            else if (addedId != null) deleteSpamEntry(addedId)
+        }
+    }
+
+    /** Counts a hit on the entry that caught an email during refresh. */
+    private fun bumpSpam(entry: SpamEntry, subject: String) {
+        val i = spamList.indexOfFirst { it.id == entry.id }
+        if (i >= 0) spamList[i] = spamList[i].copy(
+            timesSeen = spamList[i].timesSeen + 1, lastSeen = SpamList.today(), example = subject
+        )
     }
 
     // ---------- Learning ----------

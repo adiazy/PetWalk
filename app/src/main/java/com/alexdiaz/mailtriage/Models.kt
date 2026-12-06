@@ -92,8 +92,7 @@ data class AppSettings(
     val azureClientId: String = "",
     val maxPerAccount: Int = 200,   // newest N emails in each inbox
     val autoLearn: Boolean = true,
-    val learnAfter: Int = 2,       // same manual action this many times -> rule kicks in
-    val spamListUrl: String = SpamList.DEFAULT_URL   // Google Sheet CSV link; blank = off
+    val learnAfter: Int = 2        // same manual action this many times -> rule kicks in
 )
 
 /** Distinct colors for accounts (kept away from the red/orange/yellow priority dots). */

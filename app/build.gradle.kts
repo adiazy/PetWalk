@@ -12,8 +12,8 @@ android {
         applicationId = "com.alexdiaz.mailtriage"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.8"
+        versionCode = 10
+        versionName = "1.9"
         // Redirect scheme for Microsoft (Hotmail/Outlook) sign-in.
         // Must match the redirect URI registered in Azure: com.alexdiaz.mailtriage://oauth
         manifestPlaceholders["appAuthRedirectScheme"] = "com.alexdiaz.mailtriage"
