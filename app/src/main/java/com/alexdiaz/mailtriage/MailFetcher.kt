@@ -285,6 +285,45 @@ object MailFetcher {
         }
     }
 
+    /** One sender seen in an inbox: how many emails, and the newest subject. */
+    data class SenderCount(val address: String, val name: String, var count: Int, var latestSubject: String, var latestDate: Long)
+
+    /** Counts emails per sender address across the whole INBOX (sender + subject + date only). */
+    fun scanSenders(account: MailAccount, secret: String, progress: (Int, Int) -> Unit): List<SenderCount> {
+        val store = connect(account, secret)
+        try {
+            val inbox = store.getFolder("INBOX") as IMAPFolder
+            inbox.open(Folder.READ_ONLY)
+            try {
+                val total = inbox.messageCount
+                val map = mutableMapOf<String, SenderCount>()
+                var start = 1
+                while (start <= total) {
+                    val end = minOf(total, start + 499)
+                    val batch = inbox.getMessages(start, end)
+                    inbox.fetch(batch, FetchProfile().apply { add(FetchProfile.Item.ENVELOPE) })
+                    batch.forEach { m ->
+                        runCatching {
+                            val a = m.from?.firstOrNull() as? InternetAddress ?: return@runCatching
+                            val addr = a.address?.lowercase() ?: return@runCatching
+                            val date = (m.receivedDate ?: m.sentDate)?.time ?: 0L
+                            val sc = map.getOrPut(addr) { SenderCount(addr, a.personal ?: "", 0, "", 0L) }
+                            sc.count++
+                            if (date >= sc.latestDate) { sc.latestDate = date; sc.latestSubject = m.subject ?: "" }
+                        }
+                    }
+                    progress(end, total)
+                    start = end + 1
+                }
+                return map.values.toList()
+            } finally {
+                inbox.close(false)
+            }
+        } finally {
+            store.close()
+        }
+    }
+
     /** Moves many INBOX messages to Spam/Junk in batches. Returns how many were moved. */
     fun bulkMoveToSpam(account: MailAccount, secret: String, uids: List<Long>, progress: (Int, Int) -> Unit): Int {
         if (uids.isEmpty()) return 0

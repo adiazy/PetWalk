@@ -55,7 +55,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Screen { INBOX, ACCOUNTS, SETTINGS, RULES, SPAM }
+private enum class Screen { INBOX, ACCOUNTS, SETTINGS, RULES, SPAM, REPORT }
 
 @Composable
 private fun App(vm: MainViewModel = viewModel()) {
@@ -71,7 +71,7 @@ private fun App(vm: MainViewModel = viewModel()) {
 
     BackHandler(enabled = reader != null) { vm.closeReader() }
     BackHandler(enabled = reader == null && screen != Screen.INBOX) {
-        screen = if (screen == Screen.RULES || screen == Screen.SPAM) Screen.SETTINGS else Screen.INBOX
+        screen = if (screen == Screen.RULES || screen == Screen.SPAM || screen == Screen.REPORT) Screen.SETTINGS else Screen.INBOX
     }
 
     val onArchive: (TriagedEmail) -> Unit = { e ->
@@ -180,6 +180,7 @@ private fun App(vm: MainViewModel = viewModel()) {
                             Screen.SETTINGS -> "Settings"
                             Screen.RULES -> "Learned rules"
                             Screen.SPAM -> "Spam list"
+                            Screen.REPORT -> "Sender report"
                         }
                     )
                 },
@@ -221,7 +222,9 @@ private fun App(vm: MainViewModel = viewModel()) {
                 Screen.INBOX -> InboxScreen(state, vm, onDelete, onArchive, onSpam)
                 Screen.ACCOUNTS -> AccountsScreen(state, vm)
                 Screen.SETTINGS -> SettingsScreen(state, vm,
-                    onOpenRules = { screen = Screen.RULES }, onOpenSpam = { screen = Screen.SPAM })
+                    onOpenRules = { screen = Screen.RULES }, onOpenSpam = { screen = Screen.SPAM },
+                    onOpenReport = { if (state.report == null) vm.startReport(); screen = Screen.REPORT })
+                Screen.REPORT -> ReportScreen(state, vm)
                 Screen.RULES -> RulesScreen(state, vm)
                 Screen.SPAM -> SpamListScreen(state, vm)
             }
@@ -781,6 +784,129 @@ private fun RulesScreen(state: UiState, vm: MainViewModel) {
     }
 }
 
+// ------------------------------------------------------------------ Sender report
+
+@Composable
+private fun ReportScreen(state: UiState, vm: MainViewModel) {
+    val r = state.report
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var expanded by remember { mutableStateOf<String?>(null) }
+    var query by remember { mutableStateOf("") }
+    if (r == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Button(onClick = vm::startReport) { Text("Build sender report") }
+        }
+        return
+    }
+    val q = query.trim().lowercase()
+    val rows = if (q.isEmpty()) r.rows else r.rows.filter { row ->
+        row.domain.contains(q) || row.addresses.any { it.address.contains(q) || it.name.lowercase().contains(q) }
+    }
+    Column(Modifier.fillMaxSize()) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            if (r.scanning) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                Text("Counting senders… ${r.progress}", style = MaterialTheme.typography.bodySmall)
+            } else {
+                Text(
+                    "${r.totalEmails} inbox emails from ${r.rows.size} domains, most first",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = vm::startReport) { Text("Recount") }
+                    Button(onClick = { shareCsv(ctx, vm.reportCsv()) }) { Text("Share as spreadsheet (CSV)") }
+                }
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = query, onValueChange = { query = it }, label = { Text("Search domain or sender") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+            }
+            r.errors.forEach { Text(it, color = Color(0xFFD32F2F), style = MaterialTheme.typography.bodySmall) }
+        }
+        LazyColumn(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(rows, key = { it.domain }) { row ->
+                val open = expanded == row.domain
+                val blocked = vm.isBlockedDomain(row.domain)
+                Card(Modifier.fillMaxWidth().clickable { expanded = if (open) null else row.domain }) {
+                    Column(Modifier.padding(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                row.total.toString(), fontWeight = FontWeight.Bold,
+                                modifier = Modifier.width(48.dp), style = MaterialTheme.typography.titleMedium
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(row.domain, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    state.accounts.forEach { a ->
+                                        val n = row.perAccount[a.id] ?: 0
+                                        if (n > 0) {
+                                            Box(Modifier.size(8.dp).clip(CircleShape).background(Color(a.color)))
+                                            Text(" $n  ", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                    Text(
+                                        "${row.addresses.size} sender" + if (row.addresses.size == 1) "" else "s",
+                                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline
+                                    )
+                                }
+                            }
+                            if (blocked) Text("Blocked", style = MaterialTheme.typography.labelSmall, color = Color(0xFFD32F2F))
+                        }
+                        if (open) {
+                            Spacer(Modifier.height(8.dp))
+                            if (!blocked && row.domain !in SpamList.freeProviders && row.domain != "(no domain)") {
+                                OutlinedButton(onClick = {
+                                    vm.blockFromReport(SpamMatch.DOMAIN, row.domain,
+                                        row.addresses.firstOrNull()?.latestSubject.orEmpty(), row.total)
+                                }) { Text("Block whole domain") }
+                            }
+                            row.addresses.forEach { a ->
+                                val aBlocked = blocked || vm.isBlockedAddress(a.address)
+                                Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text("${a.count}", modifier = Modifier.width(40.dp), style = MaterialTheme.typography.bodySmall)
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            if (a.name.isNotBlank()) "${a.name} <${a.address}>" else a.address,
+                                            style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (a.latestSubject.isNotBlank()) Text(
+                                            a.latestSubject, style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.outline, maxLines = 1, overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (aBlocked) Text("Blocked", style = MaterialTheme.typography.labelSmall, color = Color(0xFFD32F2F))
+                                    else TextButton(onClick = {
+                                        vm.blockFromReport(SpamMatch.ADDRESS, a.address, a.latestSubject, a.count)
+                                    }) { Text("Block") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Saves the CSV to the app's cache and opens Android's share sheet (Drive, Gmail, etc.). */
+private fun shareCsv(ctx: android.content.Context, csv: String) {
+    val dir = java.io.File(ctx.cacheDir, "reports").apply { mkdirs() }
+    val stamp = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+    val file = java.io.File(dir, "Mail senders $stamp.csv")
+    file.writeText("\uFEFF" + csv)   // BOM so Excel reads accents correctly
+    val uri = androidx.core.content.FileProvider.getUriForFile(ctx, "com.alexdiaz.mailtriage.files", file)
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "text/csv"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(Intent.EXTRA_SUBJECT, "Mail senders by domain ($stamp)")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    ctx.startActivity(Intent.createChooser(send, "Share sender report"))
+}
+
 // ------------------------------------------------------------------ Whole-inbox cleanup
 
 @Composable
@@ -1109,7 +1235,8 @@ private fun SpamEntryDialog(initial: SpamEntry?, onSave: (SpamEntry) -> Unit, on
 
 @Composable
 private fun SettingsScreen(
-    state: UiState, vm: MainViewModel, onOpenRules: () -> Unit, onOpenSpam: () -> Unit
+    state: UiState, vm: MainViewModel, onOpenRules: () -> Unit, onOpenSpam: () -> Unit,
+    onOpenReport: () -> Unit
 ) {
     var key by remember(state.settings) { mutableStateOf(state.settings.claudeApiKey) }
     var model by remember(state.settings) { mutableStateOf(state.settings.claudeModel) }
@@ -1175,6 +1302,9 @@ private fun SettingsScreen(
         }
         Button(onClick = vm::startCleanup, enabled = state.accounts.isNotEmpty()) {
             Text("Check whole inbox against spam list")
+        }
+        OutlinedButton(onClick = onOpenReport, enabled = state.accounts.isNotEmpty()) {
+            Text("Sender report: emails per domain")
         }
 
         HorizontalDivider()

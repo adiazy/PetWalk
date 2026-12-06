@@ -43,6 +43,22 @@ data class CleanupState(
     val total: Int get() = hits.values.sumOf { it.size }
 }
 
+/** Sender report: inbox emails per domain across all accounts, most first. */
+data class DomainRow(
+    val domain: String,
+    val total: Int,
+    val perAccount: Map<String, Int>,                     // accountId -> count
+    val addresses: List<MailFetcher.SenderCount>          // merged across accounts, most first
+)
+
+data class ReportState(
+    val scanning: Boolean = true,
+    val progress: String = "",
+    val rows: List<DomainRow> = emptyList(),
+    val totalEmails: Int = 0,
+    val errors: List<String> = emptyList()
+)
+
 enum class ComposeMode(val title: String) { REPLY("Reply"), REPLY_ALL("Reply all"), FORWARD("Forward") }
 
 data class ComposeState(
@@ -71,7 +87,8 @@ data class UiState(
     val rules: List<LearnedRule> = emptyList(),
     val spamList: List<SpamEntry> = emptyList(),
     val compose: ComposeState? = null,
-    val cleanup: CleanupState? = null
+    val cleanup: CleanupState? = null,
+    val report: ReportState? = null
 )
 
 /** Emails the app handled on its own during a refresh (shown with an Undo bar). */
@@ -627,6 +644,102 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         learn(email, RuleAction.CATEGORY, category = category)
     }
 
+
+
+    // ---------- Sender report ----------
+    private var reportJob: Job? = null
+
+    fun startReport() {
+        if (reportJob?.isActive == true) return
+        val accounts = _state.value.accounts
+        _state.update { it.copy(report = ReportState()) }
+        reportJob = viewModelScope.launch {
+            val perAccount = mutableMapOf<String, List<MailFetcher.SenderCount>>()
+            val errors = mutableListOf<String>()
+            for (acct in accounts) {
+                try {
+                    val secret = secretFor(acct)
+                    perAccount[acct.id] = withContext(Dispatchers.IO) {
+                        MailFetcher.scanSenders(acct, secret) { done, total ->
+                            _state.update { st -> st.copy(report = st.report?.copy(progress = "${acct.email}: $done of $total")) }
+                        }
+                    }
+                } catch (e: Exception) {
+                    errors += "${acct.email}: ${e.message}"
+                }
+            }
+            val rows = withContext(Dispatchers.Default) { buildDomainRows(perAccount) }
+            _state.update {
+                it.copy(report = ReportState(
+                    scanning = false, rows = rows, totalEmails = rows.sumOf { r -> r.total }, errors = errors
+                ))
+            }
+        }
+    }
+
+    private fun buildDomainRows(perAccount: Map<String, List<MailFetcher.SenderCount>>): List<DomainRow> {
+        class Acc(var total: Int = 0, val byAccount: MutableMap<String, Int> = mutableMapOf(),
+                       val byAddress: MutableMap<String, MailFetcher.SenderCount> = mutableMapOf())
+        val byDomain = mutableMapOf<String, Acc>()
+        perAccount.forEach { (acctId, senders) ->
+            senders.forEach { sc ->
+                val d = sc.address.substringAfter('@', "(no domain)")
+                val acc = byDomain.getOrPut(d) { Acc() }
+                acc.total += sc.count
+                acc.byAccount[acctId] = (acc.byAccount[acctId] ?: 0) + sc.count
+                val merged = acc.byAddress[sc.address]
+                if (merged == null) acc.byAddress[sc.address] = sc.copy()
+                else {
+                    merged.count += sc.count
+                    if (sc.latestDate > merged.latestDate) { merged.latestDate = sc.latestDate; merged.latestSubject = sc.latestSubject }
+                }
+            }
+        }
+        return byDomain.map { (d, a) ->
+            DomainRow(d, a.total, a.byAccount, a.byAddress.values.sortedByDescending { it.count })
+        }.sortedWith(compareByDescending<DomainRow> { it.total }.thenBy { it.domain })
+    }
+
+    fun closeReport() {
+        reportJob?.cancel()
+        _state.update { it.copy(report = null) }
+    }
+
+    /** CSV of the report (domain, address, count per account, total, latest subject). */
+    fun reportCsv(): String {
+        val r = _state.value.report ?: return ""
+        val accts = _state.value.accounts
+        fun q(v: String) = "\"" + v.replace("\"", "\"\"") + "\""
+        val sb = StringBuilder()
+        sb.append((listOf("Domain", "Sender address", "Total") + accts.map { it.email } + "Latest subject")
+            .joinToString(",") { q(it) }).append("\n")
+        r.rows.forEach { row ->
+            sb.append((listOf(row.domain, "(all)", row.total.toString()) +
+                accts.map { (row.perAccount[it.id] ?: 0).toString() } + "").joinToString(",") { q(it) }).append("\n")
+        }
+        sb.append("\n")
+        r.rows.forEach { row ->
+            row.addresses.forEach { a ->
+                sb.append((listOf(row.domain, a.address, a.count.toString()) + accts.map { "" } + a.latestSubject)
+                    .joinToString(",") { q(it) }).append("\n")
+            }
+        }
+        return sb.toString()
+    }
+
+    /** Is this domain / address already caught by an active spam-list entry? */
+    fun isBlockedDomain(domain: String) = spamList.any { it.block && it.match == SpamMatch.DOMAIN &&
+        (domain == it.pattern.lowercase() || domain.endsWith("." + it.pattern.lowercase())) }
+
+    fun isBlockedAddress(address: String) =
+        SpamList.match(spamList, "<$address>", "") != null
+
+    fun blockFromReport(match: SpamMatch, pattern: String, example: String, count: Int) {
+        val existing = spamList.firstOrNull { it.match == match && it.pattern.equals(pattern, true) }
+        if (existing != null) upsertSpamEntry(existing.copy(block = true))
+        else upsertSpamEntry(SpamEntry(match = match, pattern = pattern, example = example,
+            timesSeen = 0, lastSeen = "", source = "Sender report ($count in inbox)"))
+    }
 
     // ---------- Whole-inbox spam cleanup ----------
     private var cleanupJob: Job? = null
