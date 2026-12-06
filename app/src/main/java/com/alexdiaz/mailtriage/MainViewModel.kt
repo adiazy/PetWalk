@@ -2,6 +2,10 @@ package com.alexdiaz.mailtriage
 
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import java.text.DateFormat
+import java.util.Date
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +31,23 @@ data class ReaderState(
     val foldersError: String? = null
 )
 
+enum class ComposeMode(val title: String) { REPLY("Reply"), REPLY_ALL("Reply all"), FORWARD("Forward") }
+
+data class ComposeState(
+    val mode: ComposeMode,
+    val emailKey: String,              // the email being answered / forwarded
+    val to: String,
+    val cc: String,
+    val subject: String,
+    val body: String,
+    val attachments: List<MailFetcher.Attachment> = emptyList(),
+    val loadingAttachments: Boolean = false,
+    val sending: Boolean = false,
+    val error: String? = null,
+    val inReplyTo: String? = null,
+    val references: String? = null
+)
+
 data class UiState(
     val accounts: List<MailAccount> = emptyList(),
     val settings: AppSettings = AppSettings(),
@@ -36,7 +57,8 @@ data class UiState(
     val lastRefresh: Long = 0L,
     val reader: ReaderState? = null,
     val rules: List<LearnedRule> = emptyList(),
-    val spamList: List<SpamEntry> = emptyList()
+    val spamList: List<SpamEntry> = emptyList(),
+    val compose: ComposeState? = null
 )
 
 /** Emails the app handled on its own during a refresh (shown with an Undo bar). */
@@ -58,6 +80,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var rules: MutableMap<String, LearnedRule> = mutableMapOf()
 
     private val _events = MutableSharedFlow<AutoEvent>(extraBufferCapacity = 8)
+
+    /** One-off messages shown as a snackbar (e.g. "Sent"). */
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val messages: SharedFlow<String> = _messages.asSharedFlow()
     val events: SharedFlow<AutoEvent> = _events.asSharedFlow()
 
     init {
@@ -140,6 +166,116 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeReader() = _state.update { it.copy(reader = null) }
+
+    // ---------- Reply / forward ----------
+    fun startCompose(mode: ComposeMode) {
+        val r = _state.value.reader ?: return
+        val full = r.full ?: return
+        val acct = accountFor(r.email.key) ?: return
+        val me = acct.email.lowercase()
+        val date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(full.dateMillis))
+        val original = full.plainText.take(30000)
+
+        val c = when (mode) {
+            ComposeMode.REPLY, ComposeMode.REPLY_ALL -> {
+                val to = full.replyTo.filter { it != me }.ifEmpty { full.replyTo }
+                val cc = if (mode == ComposeMode.REPLY_ALL)
+                    (full.toAddrs + full.ccAddrs).distinct().filter { it != me && it !in to } else emptyList()
+                ComposeState(
+                    mode = mode, emailKey = r.email.key,
+                    to = to.joinToString(", "), cc = cc.joinToString(", "),
+                    subject = MailSender.prefixed("Re:", full.subject),
+                    body = "\n\nOn $date, ${full.from} wrote:\n" +
+                        original.lines().joinToString("\n") { "> $it" },
+                    inReplyTo = full.messageId, references = full.references
+                )
+            }
+            ComposeMode.FORWARD -> ComposeState(
+                mode = mode, emailKey = r.email.key, to = "", cc = "",
+                subject = MailSender.prefixed("Fwd:", full.subject),
+                body = "\n\n---------- Forwarded message ----------\n" +
+                    "From: ${full.from}\nDate: $date\nSubject: ${full.subject}\n" +
+                    (if (full.to.isNotBlank()) "To: ${full.to}\n" else "") + "\n" + original,
+                loadingAttachments = full.attachmentNames.isNotEmpty()
+            )
+        }
+        _state.update { it.copy(compose = c) }
+
+        // Forward: bring the original attachments along.
+        if (mode == ComposeMode.FORWARD && full.attachmentNames.isNotEmpty()) {
+            viewModelScope.launch {
+                try {
+                    val secret = secretFor(acct)
+                    val atts = withContext(Dispatchers.IO) { MailFetcher.fetchAttachments(acct, secret, uidFor(r.email.key)) }
+                    updateCompose { it.copy(attachments = atts + it.attachments, loadingAttachments = false) }
+                } catch (e: Exception) {
+                    updateCompose { it.copy(loadingAttachments = false, error = "Couldn't load the original attachments: ${e.message}") }
+                }
+            }
+        }
+    }
+
+    fun updateCompose(f: (ComposeState) -> ComposeState) =
+        _state.update { st -> st.copy(compose = st.compose?.let(f)) }
+
+    fun discardCompose() = _state.update { it.copy(compose = null) }
+
+    /** Reads files the user picked and adds them as attachments. */
+    fun addAttachments(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val added = withContext(Dispatchers.IO) {
+                val cr = getApplication<Application>().contentResolver
+                uris.mapNotNull { uri ->
+                    runCatching {
+                        val name = cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                            if (c.moveToFirst()) c.getString(0) else null
+                        } ?: uri.lastPathSegment ?: "attachment"
+                        val type = cr.getType(uri) ?: "application/octet-stream"
+                        val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
+                        MailFetcher.Attachment(name, type, bytes)
+                    }.getOrNull()
+                }
+            }
+            updateCompose { it.copy(attachments = it.attachments + added, error = null) }
+        }
+    }
+
+    fun removeAttachment(index: Int) =
+        updateCompose { c -> c.copy(attachments = c.attachments.filterIndexed { i, _ -> i != index }) }
+
+    fun sendCompose() {
+        val c = _state.value.compose ?: return
+        if (c.sending || c.loadingAttachments) return
+        val to = MailSender.parseAddresses(c.to)
+        val cc = MailSender.parseAddresses(c.cc)
+        if (to.isEmpty()) { updateCompose { it.copy(error = "Add at least one recipient") }; return }
+        val total = c.attachments.sumOf { it.bytes.size.toLong() }
+        if (total > MAX_ATTACH_BYTES) {
+            updateCompose { it.copy(error = "Attachments are ${total / 1_048_576} MB; the limit is about 20 MB") }
+            return
+        }
+        val acct = accountFor(c.emailKey)
+        if (acct == null) { updateCompose { it.copy(error = "That account was removed") }; return }
+        updateCompose { it.copy(sending = true, error = null) }
+        viewModelScope.launch {
+            try {
+                val secret = secretFor(acct)
+                val mail = OutgoingEmail(to, cc, c.subject, c.body, c.attachments, c.inReplyTo, c.references)
+                val sent = withContext(Dispatchers.IO) { MailSender.send(acct, secret, mail) }
+                if (MailSender.needsSentCopy(acct)) {
+                    withContext(Dispatchers.IO) { runCatching { MailFetcher.appendToSent(acct, secret, sent) } }
+                }
+                _state.update { it.copy(compose = null) }
+                _messages.tryEmit("Sent from ${acct.email}")
+            } catch (e: Exception) {
+                val hint = if (acct.provider.oauth)
+                    " — if this keeps happening, go to Accounts and tap \"Sign in again\" on ${acct.email}" else ""
+                updateCompose { it.copy(sending = false, error = "Not sent: ${e.message}$hint") }
+            }
+        }
+    }
+
 
     /** Called when you expand a preview: marks it read here and on the server. */
     fun markRead(e: TriagedEmail) {
@@ -249,6 +385,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         const val UNDO_WINDOW_MS = 6000L
         const val AUTO_UNDO_WINDOW_MS = 12000L
+        const val MAX_ATTACH_BYTES = 20L * 1024 * 1024
     }
 
     // ---------- Settings ----------
@@ -305,6 +442,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setAccountColor(id: String, color: Long) {
         saveAccounts(_state.value.accounts.map { if (it.id == id) it.copy(color = color) else it })
+    }
+
+    /** Signs an Outlook account in again (e.g. to grant permission to send mail). */
+    fun signInAgainIntentFor(acct: MailAccount): Intent? = signInIntentFor(acct.email)
+
+    fun finishOutlookReauth(accountId: String, data: Intent?) {
+        if (data == null) { _state.update { it.copy(status = "Microsoft sign-in cancelled") }; return }
+        viewModelScope.launch {
+            try {
+                val authJson = OutlookAuth.completeSignIn(getApplication(), data)
+                saveAccounts(_state.value.accounts.map { if (it.id == accountId) it.copy(authStateJson = authJson) else it })
+                _state.update { it.copy(status = "Signed in again — sending is ready") }
+            } catch (e: Exception) {
+                _state.update { it.copy(status = "Microsoft sign-in failed: ${e.message}") }
+            }
+        }
     }
 
     fun removeAccount(acct: MailAccount) {
@@ -488,7 +641,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * Spam button: moves the email to Spam and, if [entry] is given, adds it to your list
      * (or switches on an existing entry for the same thing). Undo reverses both.
      */
-    fun markSpam(e: TriagedEmail, entry: SpamEntry?) {
+    /** Returns how many other loaded emails were swept to Spam with it. */
+    fun markSpam(e: TriagedEmail, entry: SpamEntry?): Int {
         if (entry != null) {
             val existing = spamList.firstOrNull {
                 it.match == entry.match && it.pattern.equals(entry.pattern, ignoreCase = true)
@@ -505,13 +659,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         moveOut(e, RuleAction.SPAM)
+
+        // Sweep: other loaded emails the new entry matches go to Spam now, not on the next Refresh.
+        if (entry == null) return 0
+        val probe = listOf(entry.copy(block = true))
+        val others = cache.values.filter { it.key != e.key && SpamList.match(probe, it.from, it.subject) != null }
+        others.forEach { moveOut(it, RuleAction.SPAM, auto = true) }
+        pendingSpamSweeps[e.key] = others.map { it.key }
+        return others.size
     }
 
+    private val pendingSpamSweeps = mutableMapOf<String, List<String>>()
     private val pendingSpamEntries = mutableMapOf<String, SpamEntry?>()
     private val pendingSpamIds = mutableMapOf<String, String>()
 
     fun undoSpam(key: String) {
         undoDelete(key)
+        pendingSpamSweeps.remove(key)?.forEach { undoDelete(it) }
         if (pendingSpamEntries.containsKey(key)) {
             val before = pendingSpamEntries.remove(key)
             val addedId = pendingSpamIds.remove(key)

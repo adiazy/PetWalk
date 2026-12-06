@@ -26,7 +26,7 @@ object OutlookAuth {
     )
     const val REDIRECT_URI = "com.alexdiaz.mailtriage://oauth"
     private const val SCOPES =
-        "https://outlook.office.com/IMAP.AccessAsUser.All offline_access openid email"
+        "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access openid email"
 
     fun signInIntent(context: Context, clientId: String, loginHint: String): Intent {
         val request = AuthorizationRequest.Builder(

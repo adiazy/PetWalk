@@ -66,6 +66,9 @@ private fun App(vm: MainViewModel = viewModel()) {
     val scope = rememberCoroutineScope()
     val reader = state.reader
 
+    val compose = state.compose
+    var confirmDiscard by remember { mutableStateOf(false) }
+
     BackHandler(enabled = reader != null) { vm.closeReader() }
     BackHandler(enabled = reader == null && screen != Screen.INBOX) {
         screen = if (screen == Screen.RULES || screen == Screen.SPAM) Screen.SETTINGS else Screen.INBOX
@@ -90,6 +93,22 @@ private fun App(vm: MainViewModel = viewModel()) {
                 message = "Moved to Trash", actionLabel = "Undo", duration = SnackbarDuration.Short
             )
             if (r == SnackbarResult.ActionPerformed) vm.undoDelete(e.key)
+        }
+    }
+
+    BackHandler(enabled = compose != null) { confirmDiscard = true }
+    if (confirmDiscard && compose != null) {
+        AlertDialog(
+            onDismissRequest = { confirmDiscard = false },
+            title = { Text("Discard this ${compose.mode.title.lowercase()}?") },
+            confirmButton = { TextButton(onClick = { confirmDiscard = false; vm.discardCompose() }) { Text("Discard") } },
+            dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text("Keep editing") } }
+        )
+    }
+    LaunchedEffect(Unit) {
+        vm.messages.collect { m ->
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showSnackbar(m, duration = SnackbarDuration.Short)
         }
     }
 
@@ -120,11 +139,12 @@ private fun App(vm: MainViewModel = viewModel()) {
             e = e,
             onConfirm = { entry ->
                 spamFor = null
-                vm.markSpam(e, entry)
+                val more = vm.markSpam(e, entry)
                 scope.launch {
                     snackbar.currentSnackbarData?.dismiss()
                     val r = snackbar.showSnackbar(
-                        message = if (entry == null) "Moved to Spam" else "Moved to Spam · ${entry.pattern} blocked",
+                        message = (if (entry == null) "Moved to Spam" else "Moved to Spam · ${entry.pattern} blocked") +
+                            (if (more > 0) " · $more more from them" else ""),
                         actionLabel = "Undo", duration = SnackbarDuration.Short
                     )
                     if (r == SnackbarResult.ActionPerformed) vm.undoSpam(e.key)
@@ -150,7 +170,8 @@ private fun App(vm: MainViewModel = viewModel()) {
         topBar = {
             TopAppBar(
                 title = {
-                    if (reader != null) Text("") else Text(
+                    if (compose != null) Text(compose.mode.title)
+                    else if (reader != null) Text("") else Text(
                         when (screen) {
                             Screen.INBOX -> "Mail Triage"
                             Screen.ACCOUNTS -> "Accounts"
@@ -161,11 +182,24 @@ private fun App(vm: MainViewModel = viewModel()) {
                     )
                 },
                 navigationIcon = {
-                    if (reader != null) TextButton(onClick = vm::closeReader) { Text("‹ Back") }
+                    if (compose != null) TextButton(onClick = { confirmDiscard = true }) { Text("‹ Discard") }
+                    else if (reader != null) TextButton(onClick = vm::closeReader) { Text("‹ Back") }
                     else if (screen != Screen.INBOX) TextButton(onClick = { screen = Screen.INBOX }) { Text("‹ Back") }
                 },
                 actions = {
-                    if (reader != null) {
+                    if (compose != null) {
+                        Button(
+                            onClick = vm::sendCompose,
+                            enabled = !compose.sending && !compose.loadingAttachments,
+                            modifier = Modifier.padding(end = 8.dp)
+                        ) {
+                            if (compose.sending) {
+                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text("Send")
+                        }
+                    } else if (reader != null) {
                         TextButton(onClick = { vm.loadFolders(); showMove = true }) { Text("Move") }
                         TextButton(onClick = { onSpam(reader.email) }) { Text("Spam") }
                         TextButton(onClick = { onArchive(reader.email) }) { Text("Archive") }
@@ -179,7 +213,8 @@ private fun App(vm: MainViewModel = viewModel()) {
         }
     ) { pad ->
         Box(Modifier.padding(pad).fillMaxSize()) {
-            if (reader != null) ReaderScreen(reader, vm, accountColor(state.accounts, reader.email.key))
+            if (compose != null) ComposeScreen(compose, vm, state.accounts)
+            else if (reader != null) ReaderScreen(reader, vm, accountColor(state.accounts, reader.email.key))
             else when (screen) {
                 Screen.INBOX -> InboxScreen(state, vm, onDelete, onArchive, onSpam)
                 Screen.ACCOUNTS -> AccountsScreen(state, vm)
@@ -491,6 +526,23 @@ private fun ReaderScreen(r: ReaderState, vm: MainViewModel, acctColor: Color) {
                 Spacer(Modifier.height(6.dp))
                 Text("Summary: " + r.email.summary, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
             }
+            if (r.full != null) {
+                if (r.full!!.attachmentNames.isNotEmpty()) {
+                    Text(
+                        "📎 " + r.full!!.attachmentNames.joinToString(", "),
+                        style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Button(onClick = { vm.startCompose(ComposeMode.REPLY) }) { Text("Reply") }
+                    FilledTonalButton(onClick = { vm.startCompose(ComposeMode.REPLY_ALL) }) { Text("Reply all") }
+                    FilledTonalButton(onClick = { vm.startCompose(ComposeMode.FORWARD) }) { Text("Forward") }
+                }
+            }
             if (r.full?.html != null && !showImages) {
                 TextButton(onClick = { showImages = true }, contentPadding = PaddingValues(0.dp)) {
                     Text("Show images")
@@ -557,6 +609,11 @@ private fun AccountsScreen(state: UiState, vm: MainViewModel) {
     var password by remember { mutableStateOf("") }
     var host by remember { mutableStateOf("") }
 
+    var reauthId by remember { mutableStateOf<String?>(null) }
+    val reauthLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        reauthId?.let { vm.finishOutlookReauth(it, res.data) }
+        reauthId = null
+    }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         vm.finishOutlookSignIn(email, res.data)
         email = ""
@@ -584,6 +641,12 @@ private fun AccountsScreen(state: UiState, vm: MainViewModel) {
                             Text(a.email, fontWeight = FontWeight.SemiBold)
                             Text(a.provider.label + " · tap the circle to change color",
                                 style = MaterialTheme.typography.labelSmall)
+                        }
+                        if (a.provider.oauth) {
+                            TextButton(onClick = {
+                                reauthId = a.id
+                                vm.signInAgainIntentFor(a)?.let { reauthLauncher.launch(it) }
+                            }) { Text("Sign in again") }
                         }
                         TextButton(onClick = { vm.removeAccount(a) }) { Text("Remove") }
                     }
@@ -714,6 +777,80 @@ private fun RulesScreen(state: UiState, vm: MainViewModel) {
             }
         }
     }
+}
+
+// ------------------------------------------------------------------ Compose
+
+@Composable
+private fun ComposeScreen(c: ComposeState, vm: MainViewModel, accounts: List<MailAccount>) {
+    val acct = accounts.firstOrNull { c.emailKey.startsWith("${it.id}:") }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        vm.addAttachments(uris)
+    }
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (acct != null) Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(10.dp).clip(CircleShape).background(Color(acct.color)))
+            Spacer(Modifier.width(6.dp))
+            Text("From: ${acct.email}", style = MaterialTheme.typography.labelMedium,
+                color = Color(acct.color), fontWeight = FontWeight.SemiBold)
+        }
+        OutlinedTextField(
+            value = c.to, onValueChange = { v -> vm.updateCompose { it.copy(to = v) } },
+            label = { Text("To") }, modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email)
+        )
+        OutlinedTextField(
+            value = c.cc, onValueChange = { v -> vm.updateCompose { it.copy(cc = v) } },
+            label = { Text("Cc") }, modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email)
+        )
+        OutlinedTextField(
+            value = c.subject, onValueChange = { v -> vm.updateCompose { it.copy(subject = v) } },
+            label = { Text("Subject") }, singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }) { Text("📎 Attach files") }
+            Spacer(Modifier.width(8.dp))
+            if (c.loadingAttachments) {
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(6.dp))
+                Text("Getting the original attachments…", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+        c.attachments.forEachIndexed { i, a ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "${a.name}  (${formatSize(a.bytes.size.toLong())})",
+                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                TextButton(onClick = { vm.removeAttachment(i) }) { Text("Remove") }
+            }
+        }
+        if (c.attachments.isNotEmpty()) {
+            Text(
+                "Total ${formatSize(c.attachments.sumOf { it.bytes.size.toLong() })} (limit about 20 MB)",
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline
+            )
+        }
+
+        c.error?.let { Text(it, color = Color(0xFFD32F2F), style = MaterialTheme.typography.bodySmall) }
+
+        OutlinedTextField(
+            value = c.body, onValueChange = { v -> vm.updateCompose { it.copy(body = v) } },
+            label = { Text("Message") }, modifier = Modifier.fillMaxWidth(), minLines = 12
+        )
+    }
+}
+
+private fun formatSize(bytes: Long): String = when {
+    bytes >= 1_048_576 -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1_048_576.0)
+    bytes >= 1024 -> "${bytes / 1024} KB"
+    else -> "$bytes B"
 }
 
 // ------------------------------------------------------------------ Spam

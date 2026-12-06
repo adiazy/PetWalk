@@ -82,8 +82,79 @@ object MailFetcher {
         val subject: String,
         val dateMillis: Long,
         val html: String?,
-        val text: String
-    )
+        val text: String,
+        // For reply / forward:
+        val replyTo: List<String> = emptyList(),   // plain addresses to reply to
+        val toAddrs: List<String> = emptyList(),
+        val ccAddrs: List<String> = emptyList(),
+        val messageId: String? = null,
+        val references: String? = null,
+        val attachmentNames: List<String> = emptyList()
+    ) {
+        /** Body as plain text (from the text part, or the HTML stripped). */
+        val plainText: String get() = text.ifBlank { html?.let { htmlToText(it) }.orEmpty() }
+    }
+
+    /** One attachment's content (outgoing, or copied from an email being forwarded). */
+    class Attachment(val name: String, val mimeType: String, val bytes: ByteArray)
+
+    fun htmlToText(html: String): String = clean(stripHtml(html))
+
+    private fun addrs(a: Array<Address>?): List<String> =
+        a?.mapNotNull { (it as? InternetAddress)?.address?.lowercase() }.orEmpty()
+
+    /** Collects attachment parts (any part with a filename that isn't the body). */
+    private fun collectAttachments(part: Part, out: MutableList<Part>) {
+        if (part.isMimeType("multipart/*")) {
+            val mp = part.content as? Multipart ?: return
+            for (i in 0 until mp.count) collectAttachments(mp.getBodyPart(i), out)
+        } else if (!part.fileName.isNullOrBlank() &&
+            (Part.ATTACHMENT.equals(part.disposition, true) || !part.isMimeType("text/*"))) {
+            out += part
+        }
+    }
+
+    /** Downloads the attachments of one INBOX message (used when forwarding). */
+    fun fetchAttachments(account: MailAccount, secret: String, uid: Long): List<Attachment> {
+        val store = connect(account, secret)
+        try {
+            val inbox = store.getFolder("INBOX") as IMAPFolder
+            inbox.open(Folder.READ_ONLY)
+            try {
+                val msg = inbox.getMessageByUID(uid) ?: return emptyList()
+                val parts = mutableListOf<Part>()
+                collectAttachments(msg, parts)
+                return parts.map { p ->
+                    Attachment(
+                        name = javax.mail.internet.MimeUtility.decodeText(p.fileName),
+                        mimeType = p.contentType.substringBefore(';').trim().ifBlank { "application/octet-stream" },
+                        bytes = p.inputStream.use { it.readBytes() }
+                    )
+                }
+            } finally {
+                inbox.close(false)
+            }
+        } finally {
+            store.close()
+        }
+    }
+
+    /** Saves a copy of a sent message to the account's Sent folder (for providers that don't do it). */
+    fun appendToSent(account: MailAccount, secret: String, message: javax.mail.Message) {
+        val store = connect(account, secret)
+        try {
+            val all = store.defaultFolder.list("*")
+            val sent = all.firstOrNull { f ->
+                (f as? IMAPFolder)?.attributes?.any { it.equals("\\Sent", true) } == true
+            } ?: listOf("Sent", "Sent Items", "Sent Messages", "INBOX.Sent", "Enviados")
+                .firstNotNullOfOrNull { n -> all.firstOrNull { it.fullName.equals(n, true) } }
+            ?: return
+            message.setFlag(Flags.Flag.SEEN, true)
+            sent.appendMessages(arrayOf(message))
+        } finally {
+            store.close()
+        }
+    }
 
     /** Reads the full message and marks it as read on the server. */
     fun fetchFull(account: MailAccount, secret: String, uid: Long): FullEmail {
@@ -102,7 +173,16 @@ object MailFetcher {
                     subject = msg.subject ?: "(no subject)",
                     dateMillis = (msg.receivedDate ?: msg.sentDate ?: Date()).time,
                     html = findPart(msg, "text/html"),
-                    text = findPart(msg, "text/plain") ?: ""
+                    text = findPart(msg, "text/plain") ?: "",
+                    replyTo = addrs(msg.replyTo).ifEmpty { addrs(msg.from) },
+                    toAddrs = addrs(msg.getRecipients(Message.RecipientType.TO)),
+                    ccAddrs = addrs(msg.getRecipients(Message.RecipientType.CC)),
+                    messageId = msg.getHeader("Message-ID")?.firstOrNull(),
+                    references = msg.getHeader("References")?.firstOrNull(),
+                    attachmentNames = runCatching {
+                        val parts = mutableListOf<Part>(); collectAttachments(msg, parts)
+                        parts.map { javax.mail.internet.MimeUtility.decodeText(it.fileName) }
+                    }.getOrDefault(emptyList())
                 )
             } finally {
                 inbox.close(false)
