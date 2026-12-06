@@ -698,6 +698,7 @@ private fun SettingsScreen(state: UiState, vm: MainViewModel, onOpenRules: () ->
     var max by remember(state.settings) { mutableStateOf(state.settings.maxPerAccount.toString()) }
     var autoLearn by remember(state.settings) { mutableStateOf(state.settings.autoLearn) }
     var learnAfter by remember(state.settings) { mutableStateOf(state.settings.learnAfter.toString()) }
+    var spamUrl by remember(state.settings) { mutableStateOf(state.settings.spamListUrl) }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -739,10 +740,30 @@ private fun SettingsScreen(state: UiState, vm: MainViewModel, onOpenRules: () ->
                     azureClientId = clientId,
                     maxPerAccount = max.toIntOrNull()?.coerceIn(10, 1000) ?: 200,
                     autoLearn = autoLearn,
-                    learnAfter = learnAfter.toIntOrNull()?.coerceIn(1, 10) ?: 2
+                    learnAfter = learnAfter.toIntOrNull()?.coerceIn(1, 10) ?: 2,
+                    spamListUrl = spamUrl
                 )
             )
         }) { Text("Save") }
+
+        HorizontalDivider()
+        Text("Spam list", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Emails matching a row with Block = TRUE in your Google Sheet \"Mail Triage – Spam Sender List\" " +
+                "go to that account's Spam folder on every Refresh, with an Undo bar. " +
+                "Edit the sheet to add or unblock senders. Clear this link to turn the spam list off.",
+            style = MaterialTheme.typography.bodySmall
+        )
+        OutlinedTextField(
+            value = spamUrl, onValueChange = { spamUrl = it }, label = { Text("Spam list link (CSV)") },
+            singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { spamUrl = SpamList.DEFAULT_URL }) { Text("Reset link") }
+            Button(onClick = {
+                vm.saveSettings(state.settings.copy(spamListUrl = spamUrl))
+            }) { Text("Save link") }
+        }
 
         HorizontalDivider()
         Text("Learn from what I do", style = MaterialTheme.typography.titleMedium)

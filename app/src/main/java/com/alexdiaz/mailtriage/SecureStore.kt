@@ -40,7 +40,8 @@ class SecureStore(context: Context) {
         azureClientId = prefs.getString("azureClientId", "") ?: "",
         maxPerAccount = prefs.getInt("perAccount", 200),
         autoLearn = prefs.getBoolean("autoLearn", true),
-        learnAfter = prefs.getInt("learnAfter", 2)
+        learnAfter = prefs.getInt("learnAfter", 2),
+        spamListUrl = prefs.getString("spamListUrl", SpamList.DEFAULT_URL) ?: SpamList.DEFAULT_URL
     )
 
     fun saveSettings(s: AppSettings) {
@@ -51,6 +52,7 @@ class SecureStore(context: Context) {
             .putInt("perAccount", s.maxPerAccount)
             .putBoolean("autoLearn", s.autoLearn)
             .putInt("learnAfter", s.learnAfter)
+            .putString("spamListUrl", s.spamListUrl.trim())
             .apply()
     }
 
@@ -82,6 +84,10 @@ class SecureStore(context: Context) {
         rules.sortedByDescending { it.updated }.take(2000).forEach { arr.put(it.toJson()) }
         prefs.edit().putString("rules", arr.toString()).apply()
     }
+
+    // ---- Last good copy of the spam list (used if the sheet can't be downloaded) ----
+    fun loadSpamCsv(): String = prefs.getString("spamCsv", "") ?: ""
+    fun saveSpamCsv(csv: String) = prefs.edit().putString("spamCsv", csv).apply()
 
     fun lastRefresh(): Long = prefs.getLong("lastRefresh", 0L)
 }

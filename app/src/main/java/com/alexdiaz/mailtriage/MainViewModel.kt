@@ -210,6 +210,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         RuleAction.DELETE -> MailFetcher.moveToTrash(acct, secret, uid)
                         RuleAction.ARCHIVE -> MailFetcher.archive(acct, secret, uid)
                         RuleAction.MOVE -> MailFetcher.moveToFolder(acct, secret, uid, folder)
+                        RuleAction.SPAM -> MailFetcher.moveToSpam(acct, secret, uid)
                         RuleAction.CATEGORY -> Unit
                     }
                 }
@@ -348,9 +349,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (updatedAccounts != accounts) saveAccounts(updatedAccounts)
 
             // Only send emails we haven't seen before to Claude.
+            // Your spam list (Google Sheet): matching emails go to that account's Spam folder.
+            val spamEntries = withContext(Dispatchers.IO) { loadSpamList(settings, errors) }
+            val spamOut = mutableListOf<TriagedEmail>()
+            if (spamEntries.isNotEmpty()) {
+                fetched.filter { it.key !in pendingDeletes }.forEach { f ->
+                    if (SpamList.match(spamEntries, f.from, f.subject) != null) {
+                        spamOut += cache.remove(f.key) ?: Rules.classify(f)
+                    }
+                }
+            }
+            val spamKeys = spamOut.map { it.key }.toSet()
+
             // Keep read/unread in sync for emails we already have.
             fetched.forEach { f -> cache[f.key]?.let { c -> if (c.unread != f.unread) cache[f.key] = c.copy(unread = f.unread) } }
-            val newOnes = fetched.filter { it.key !in cache && it.key !in pendingDeletes }
+            val newOnes = fetched.filter { it.key !in cache && it.key !in pendingDeletes && it.key !in spamKeys }
 
             // Learned rules first: deletes/moves skip Claude entirely.
             val autoOut = mutableListOf<Pair<TriagedEmail, LearnedRule>>()
@@ -358,7 +371,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val toTriage = newOnes.filter { raw ->
                 val r = activeRule(raw)
                 when (r?.action) {
-                    RuleAction.DELETE, RuleAction.ARCHIVE, RuleAction.MOVE -> { autoOut += Rules.classify(raw) to r!!; false }
+                    RuleAction.DELETE, RuleAction.ARCHIVE, RuleAction.MOVE, RuleAction.SPAM -> { autoOut += Rules.classify(raw) to r!!; false }
                     RuleAction.CATEGORY -> { categoryRules[raw.key] = r!!; true }
                     null -> true
                 }
@@ -405,23 +418,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     status = (if (errors.isEmpty())
                         "${newOnes.size} new · $important important"
                     else "Some problems:\n" + errors.joinToString("\n")) +
-                        (if (autoOut.isNotEmpty()) " · ${autoOut.size} handled by your rules" else "")
+                        (if (autoOut.isNotEmpty()) " · ${autoOut.size} handled by your rules" else "") +
+                        (if (spamOut.isNotEmpty()) " · ${spamOut.size} to Spam" else "")
                 )
             }
 
-            if (autoOut.isNotEmpty()) {
+            if (autoOut.isNotEmpty() || spamOut.isNotEmpty()) {
                 autoOut.forEach { (e, r) ->
                     moveOut(e, r.action, r.folder, auto = true, undoMs = AUTO_UNDO_WINDOW_MS)
+                }
+                spamOut.forEach { e ->
+                    moveOut(e, RuleAction.SPAM, auto = true, undoMs = AUTO_UNDO_WINDOW_MS)
                 }
                 val deleted = autoOut.count { it.second.action == RuleAction.DELETE }
                 val archived = autoOut.count { it.second.action == RuleAction.ARCHIVE }
                 val moved = autoOut.size - deleted - archived
                 val parts = listOfNotNull(
+                    if (spamOut.isNotEmpty()) "${spamOut.size} to Spam" else null,
                     if (deleted > 0) "$deleted deleted" else null,
                     if (archived > 0) "$archived archived" else null,
                     if (moved > 0) "$moved moved" else null
                 )
-                _events.tryEmit(AutoEvent(autoOut.map { it.first.key }, "Your rules: " + parts.joinToString(", ")))
+                _events.tryEmit(AutoEvent(
+                    autoOut.map { it.first.key } + spamOut.map { it.key },
+                    "Handled for you: " + parts.joinToString(", ")
+                ))
             }
         }
     }
@@ -432,6 +453,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         store.saveCache(cache.values)
         _state.update { it.copy(emails = sorted(cache.values)) }
         learn(email, RuleAction.CATEGORY, category = category)
+    }
+
+    // ---------- Spam list ----------
+    /** Downloads the sheet (keeping a copy); falls back to the last copy if it can't. */
+    private fun loadSpamList(settings: AppSettings, errors: MutableList<String>): List<BlockEntry> {
+        if (settings.spamListUrl.isBlank()) return emptyList()
+        val csv = try {
+            SpamList.download(settings.spamListUrl).also { store.saveSpamCsv(it) }
+        } catch (e: Exception) {
+            val last = store.loadSpamCsv()
+            errors += "Spam list: ${e.message}" + if (last.isNotBlank()) " (used the last copy)" else ""
+            last
+        }
+        return SpamList.parse(csv)
     }
 
     // ---------- Learning ----------

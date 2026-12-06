@@ -158,6 +158,24 @@ object MailFetcher {
         return created
     }
 
+    /** Moves one message to the account's Spam/Junk folder (Trash if it has none). */
+    fun moveToSpam(account: MailAccount, secret: String, uid: Long) =
+        move(account, secret, uid) { store ->
+            findJunk(store) ?: findTrash(store)
+                ?: throw IllegalStateException("Couldn't find a Spam or Trash folder")
+        }
+
+    private fun findJunk(store: Store): Folder? {
+        val all = store.defaultFolder.list("*")
+        all.firstOrNull { f ->
+            (f as? IMAPFolder)?.attributes?.any { it.equals("\\Junk", ignoreCase = true) } == true
+        }?.let { return it }
+        val names = listOf("[Gmail]/Spam", "[Google Mail]/Spam", "Junk", "Junk Email", "Junk E-mail",
+            "Spam", "Bulk Mail", "Bulk", "INBOX.Junk", "INBOX.Spam", "Correo no deseado")
+        for (n in names) all.firstOrNull { it.fullName.equals(n, ignoreCase = true) }?.let { return it }
+        return all.firstOrNull { it.name.contains("spam", true) || it.name.contains("junk", true) }
+    }
+
     /** Moves one message from INBOX to the folder with this full name. */
     fun moveToFolder(account: MailAccount, secret: String, uid: Long, folderFullName: String) =
         move(account, secret, uid) { store ->
