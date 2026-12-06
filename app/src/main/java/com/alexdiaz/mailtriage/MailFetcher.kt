@@ -238,6 +238,87 @@ object MailFetcher {
         return created
     }
 
+    /** An inbox email that matches your spam list. */
+    data class SpamHit(val uid: Long, val from: String, val subject: String, val entryId: String)
+
+    /**
+     * Checks EVERY email in INBOX (sender and subject only, in batches) against [entries].
+     * Read-only: nothing is moved here. [progress] gets (checked, total).
+     */
+    fun scanInboxForSpam(
+        account: MailAccount, secret: String, entries: List<SpamEntry>,
+        progress: (Int, Int) -> Unit
+    ): List<SpamHit> {
+        val store = connect(account, secret)
+        try {
+            val inbox = store.getFolder("INBOX") as IMAPFolder
+            inbox.open(Folder.READ_ONLY)
+            try {
+                val total = inbox.messageCount
+                val hits = mutableListOf<SpamHit>()
+                var start = 1
+                while (start <= total) {
+                    val end = minOf(total, start + 499)
+                    val batch = inbox.getMessages(start, end)
+                    inbox.fetch(batch, FetchProfile().apply {
+                        add(FetchProfile.Item.ENVELOPE)
+                        add(UIDFolder.FetchProfileItem.UID)
+                    })
+                    batch.forEach { m ->
+                        runCatching {
+                            val from = formatFrom(m.from)
+                            val subject = m.subject ?: ""
+                            SpamList.match(entries, from, subject)?.let { e ->
+                                hits += SpamHit(inbox.getUID(m), from, subject, e.id)
+                            }
+                        }
+                    }
+                    progress(end, total)
+                    start = end + 1
+                }
+                return hits
+            } finally {
+                inbox.close(false)
+            }
+        } finally {
+            store.close()
+        }
+    }
+
+    /** Moves many INBOX messages to Spam/Junk in batches. Returns how many were moved. */
+    fun bulkMoveToSpam(account: MailAccount, secret: String, uids: List<Long>, progress: (Int, Int) -> Unit): Int {
+        if (uids.isEmpty()) return 0
+        val store = connect(account, secret)
+        try {
+            val dest = findJunk(store) ?: findTrash(store)
+                ?: throw IllegalStateException("Couldn't find a Spam or Trash folder")
+            val inbox = store.getFolder("INBOX") as IMAPFolder
+            inbox.open(Folder.READ_WRITE)
+            var moved = 0
+            try {
+                uids.chunked(200).forEach { chunk ->
+                    val msgs = inbox.getMessagesByUID(chunk.toLongArray()).filterNotNull().toTypedArray()
+                    if (msgs.isNotEmpty()) {
+                        try {
+                            inbox.moveMessages(msgs, dest)
+                        } catch (e: Exception) {
+                            inbox.copyMessages(msgs, dest)
+                            msgs.forEach { it.setFlag(Flags.Flag.DELETED, true) }
+                            inbox.expunge(msgs)
+                        }
+                        moved += msgs.size
+                    }
+                    progress(moved, uids.size)
+                }
+            } finally {
+                if (inbox.isOpen) inbox.close(false)
+            }
+            return moved
+        } finally {
+            store.close()
+        }
+    }
+
     /** Moves one message to the account's Spam/Junk folder (Trash if it has none). */
     fun moveToSpam(account: MailAccount, secret: String, uid: Long) =
         move(account, secret, uid) { store ->

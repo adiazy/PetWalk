@@ -154,6 +154,8 @@ private fun App(vm: MainViewModel = viewModel()) {
         )
     }
 
+    state.cleanup?.let { c -> CleanupDialog(c, state, vm) }
+
     var showMove by remember { mutableStateOf(false) }
     if (reader == null) showMove = false
     if (showMove && reader != null) {
@@ -779,6 +781,87 @@ private fun RulesScreen(state: UiState, vm: MainViewModel) {
     }
 }
 
+// ------------------------------------------------------------------ Whole-inbox cleanup
+
+@Composable
+private fun CleanupDialog(c: CleanupState, state: UiState, vm: MainViewModel) {
+    val busy = c.phase == CleanupState.Phase.SCANNING || c.phase == CleanupState.Phase.MOVING
+    AlertDialog(
+        onDismissRequest = { if (!busy) vm.closeCleanup() },
+        title = {
+            Text(when (c.phase) {
+                CleanupState.Phase.SCANNING -> "Checking your inboxes…"
+                CleanupState.Phase.REVIEW -> if (c.total == 0) "No spam found" else "${c.total} emails match your spam list"
+                CleanupState.Phase.MOVING -> "Moving to Spam…"
+                CleanupState.Phase.DONE -> "Done"
+            })
+        },
+        text = {
+            Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
+                if (busy) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(8.dp))
+                    Text(c.progress, style = MaterialTheme.typography.bodySmall)
+                    if (c.phase == CleanupState.Phase.SCANNING) Text(
+                        "Only senders and subjects are read. Nothing moves until you confirm.",
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline
+                    )
+                }
+                if (c.phase == CleanupState.Phase.REVIEW && c.total > 0) {
+                    // Per account
+                    state.accounts.forEach { a ->
+                        val n = c.hits[a.id]?.size ?: 0
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(10.dp).clip(CircleShape).background(Color(a.color)))
+                            Spacer(Modifier.width(6.dp))
+                            Text("${a.email}: $n", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    // Per spam-list entry
+                    Text("Caught by", style = MaterialTheme.typography.labelLarge)
+                    val byEntry = c.hits.values.flatten().groupingBy { it.entryId }.eachCount()
+                        .entries.sortedByDescending { it.value }
+                    byEntry.forEach { (id, n) ->
+                        val en = state.spamList.firstOrNull { it.id == id }
+                        Text("$n × ${en?.pattern ?: "?"}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text("Examples", style = MaterialTheme.typography.labelLarge)
+                    c.hits.values.flatten().take(40).forEach { h ->
+                        Text(
+                            "${h.from.substringBefore(" <")} — ${h.subject}",
+                            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "They go to each account's Spam folder, where you can still find them. " +
+                            "If an entry looks wrong, cancel, switch it off in the spam list, and check again.",
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline
+                    )
+                }
+                if (c.phase == CleanupState.Phase.DONE) Text(c.result)
+                c.errors.forEach { Text(it, color = Color(0xFFD32F2F), style = MaterialTheme.typography.bodySmall) }
+            }
+        },
+        confirmButton = {
+            when (c.phase) {
+                CleanupState.Phase.REVIEW ->
+                    if (c.total > 0) Button(onClick = vm::confirmCleanup) { Text("Move ${c.total} to Spam") }
+                    else TextButton(onClick = vm::closeCleanup) { Text("Close") }
+                CleanupState.Phase.DONE -> TextButton(onClick = vm::closeCleanup) { Text("Close") }
+                else -> {}
+            }
+        },
+        dismissButton = {
+            if (c.phase == CleanupState.Phase.SCANNING || (c.phase == CleanupState.Phase.REVIEW && c.total > 0)) {
+                TextButton(onClick = vm::closeCleanup) { Text("Cancel") }
+            }
+        }
+    )
+}
+
 // ------------------------------------------------------------------ Compose
 
 @Composable
@@ -926,6 +1009,10 @@ private fun SpamListScreen(state: UiState, vm: MainViewModel) {
             Spacer(Modifier.width(8.dp))
             Button(onClick = { adding = true }) { Text("Add") }
         }
+        OutlinedButton(
+            onClick = vm::startCleanup, enabled = state.accounts.isNotEmpty(),
+            modifier = Modifier.padding(horizontal = 12.dp)
+        ) { Text("Check whole inbox against this list") }
         Text(
             "${state.spamList.count { it.block }} active · ${state.spamList.count { !it.block }} off. " +
                 "Switched-off entries are kept so you remember you allowed them.",
@@ -1085,6 +1172,9 @@ private fun SettingsScreen(
         )
         OutlinedButton(onClick = onOpenSpam) {
             Text("Edit spam list (${state.spamList.count { it.block }} active of ${state.spamList.size})")
+        }
+        Button(onClick = vm::startCleanup, enabled = state.accounts.isNotEmpty()) {
+            Text("Check whole inbox against spam list")
         }
 
         HorizontalDivider()

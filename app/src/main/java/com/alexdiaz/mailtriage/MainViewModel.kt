@@ -31,6 +31,18 @@ data class ReaderState(
     val foldersError: String? = null
 )
 
+/** "Check whole inbox against spam list": scan first, you confirm, then everything moves. */
+data class CleanupState(
+    val phase: Phase = Phase.SCANNING,
+    val progress: String = "",
+    val hits: Map<String, List<MailFetcher.SpamHit>> = emptyMap(),   // accountId -> matches
+    val errors: List<String> = emptyList(),
+    val result: String = ""
+) {
+    enum class Phase { SCANNING, REVIEW, MOVING, DONE }
+    val total: Int get() = hits.values.sumOf { it.size }
+}
+
 enum class ComposeMode(val title: String) { REPLY("Reply"), REPLY_ALL("Reply all"), FORWARD("Forward") }
 
 data class ComposeState(
@@ -58,7 +70,8 @@ data class UiState(
     val reader: ReaderState? = null,
     val rules: List<LearnedRule> = emptyList(),
     val spamList: List<SpamEntry> = emptyList(),
-    val compose: ComposeState? = null
+    val compose: ComposeState? = null,
+    val cleanup: CleanupState? = null
 )
 
 /** Emails the app handled on its own during a refresh (shown with an Undo bar). */
@@ -612,6 +625,84 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         store.saveCache(cache.values)
         _state.update { it.copy(emails = sorted(cache.values)) }
         learn(email, RuleAction.CATEGORY, category = category)
+    }
+
+
+    // ---------- Whole-inbox spam cleanup ----------
+    private var cleanupJob: Job? = null
+
+    fun startCleanup() {
+        if (cleanupJob?.isActive == true) return
+        val accounts = _state.value.accounts
+        val entries = spamList.filter { it.block }
+        _state.update { it.copy(cleanup = CleanupState()) }
+        cleanupJob = viewModelScope.launch {
+            val hits = mutableMapOf<String, List<MailFetcher.SpamHit>>()
+            val errors = mutableListOf<String>()
+            for (acct in accounts) {
+                try {
+                    val secret = secretFor(acct)
+                    hits[acct.id] = withContext(Dispatchers.IO) {
+                        MailFetcher.scanInboxForSpam(acct, secret, entries) { done, total ->
+                            _state.update { st -> st.copy(cleanup = st.cleanup?.copy(progress = "${acct.email}: checked $done of $total")) }
+                        }
+                    }
+                } catch (e: Exception) {
+                    errors += "${acct.email}: ${e.message}"
+                }
+            }
+            _state.update { st ->
+                st.copy(cleanup = st.cleanup?.copy(phase = CleanupState.Phase.REVIEW, hits = hits, errors = errors, progress = ""))
+            }
+        }
+    }
+
+    fun confirmCleanup() {
+        val c = _state.value.cleanup ?: return
+        if (c.phase != CleanupState.Phase.REVIEW || c.total == 0) return
+        _state.update { it.copy(cleanup = c.copy(phase = CleanupState.Phase.MOVING)) }
+        cleanupJob = viewModelScope.launch {
+            var moved = 0
+            val errors = mutableListOf<String>()
+            for ((accountId, list) in c.hits) {
+                if (list.isEmpty()) continue
+                val acct = _state.value.accounts.firstOrNull { it.id == accountId } ?: continue
+                try {
+                    val secret = secretFor(acct)
+                    moved += withContext(Dispatchers.IO) {
+                        MailFetcher.bulkMoveToSpam(acct, secret, list.map { it.uid }) { done, total ->
+                            _state.update { st -> st.copy(cleanup = st.cleanup?.copy(progress = "${acct.email}: moved $done of $total")) }
+                        }
+                    }
+                    // Drop them from the app's list too.
+                    list.forEach { h -> cache.remove("${acct.id}:${h.uid}") }
+                } catch (e: Exception) {
+                    errors += "${acct.email}: ${e.message}"
+                }
+            }
+            // Count the catches on each spam-list entry.
+            c.hits.values.flatten().groupingBy { it.entryId }.eachCount().forEach { (id, n) ->
+                val i = spamList.indexOfFirst { it.id == id }
+                if (i >= 0) spamList[i] = spamList[i].copy(timesSeen = spamList[i].timesSeen + n, lastSeen = SpamList.today())
+            }
+            saveSpam()
+            withContext(Dispatchers.IO) { store.saveCache(cache.values) }
+            _state.update { st ->
+                st.copy(
+                    emails = sorted(cache.values),
+                    cleanup = st.cleanup?.copy(
+                        phase = CleanupState.Phase.DONE, progress = "", errors = errors,
+                        result = "Moved $moved emails to Spam."
+                    )
+                )
+            }
+        }
+    }
+
+    fun closeCleanup() {
+        if (_state.value.cleanup?.phase == CleanupState.Phase.MOVING) return   // let it finish
+        cleanupJob?.cancel()
+        _state.update { it.copy(cleanup = null) }
     }
 
     // ---------- Spam list (on the phone) ----------
