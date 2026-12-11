@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -44,6 +45,10 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Density
@@ -69,6 +74,7 @@ fun PlayerScreen(vm: KaraokeViewModel) {
                 position = clock.positionMs
                 playing = clock.isPlaying
                 duration = clock.durationMs ?: song.durationMs
+                vm.syncVideo(position, playing)
             }
         }
     }
@@ -115,6 +121,16 @@ fun PlayerScreen(vm: KaraokeViewModel) {
                         browseButtonFocus = browseButtonFocus,
                     )
                 }
+                val videoSize = look.videoWindow.sizeDp
+                if (vm.videoAvailable && !vm.videoHidden && videoSize > 0) {
+                    MusicVideo(
+                        vm,
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 96.dp, end = 40.dp)
+                            .size((if (browsing) videoSize * LYRICS_SCALE_WHILE_PICKING else videoSize.toFloat()).dp),
+                    )
+                }
             }
             if (browsing) {
                 NextSongPanel(vm, Modifier.fillMaxWidth(PANEL_WIDTH).fillMaxHeight()) {
@@ -132,6 +148,25 @@ fun PlayerScreen(vm: KaraokeViewModel) {
         runCatching { browseButtonFocus.requestFocus() }
         refocusBrowseButton = false
     }
+}
+
+/** The song's music video, muted and cropped to a square; it follows the song's position. */
+@OptIn(UnstableApi::class)
+@Composable
+private fun MusicVideo(vm: KaraokeViewModel, modifier: Modifier) {
+    AndroidView(
+        factory = { context ->
+            PlayerView(context).apply {
+                useController = false
+                isFocusable = false
+                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+                player = vm.videoPlayer
+            }
+        },
+        onRelease = { it.player = null },
+        modifier = modifier.clip(RoundedCornerShape(12.dp)),
+    )
 }
 
 /** Draws [content] at [scale] of its normal size (text, spacing and buttons together). */
@@ -270,6 +305,11 @@ private fun PlayerContent(
             }
             Button(onClick = onBrowse, enabled = enabled, modifier = Modifier.focusRequester(browseButtonFocus)) {
                 Text("🎵 Pick next song")
+            }
+            if (vm.videoAvailable && LocalAppearance.current.videoWindow != VideoWindow.Off) {
+                Button(onClick = { vm.videoHidden = !vm.videoHidden }, enabled = enabled) {
+                    Text(if (vm.videoHidden) "🎬 Video: Off" else "🎬 Video: On")
+                }
             }
             if (song.uri != null) {
                 Button(onClick = { vm.setRandomAfterCurrent(vm.randomScope == null) }, enabled = enabled) {

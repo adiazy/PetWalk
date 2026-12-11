@@ -2,6 +2,7 @@ package com.karaoketv
 
 import android.app.Application
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.compose.foundation.lazy.LazyListState
@@ -53,6 +54,9 @@ import com.karaoketv.media.StopwatchClock
 import com.karaoketv.media.VocalRemover
 import com.karaoketv.ui.Appearance
 import com.karaoketv.ui.AppearanceStore
+import com.karaoketv.ui.VideoWindow
+import com.karaoketv.core.lyrics.LyricsFileNames
+import kotlin.math.abs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -367,6 +371,84 @@ class KaraokeViewModel(app: Application) : AndroidViewModel(app) {
         play(Song(id = "url:$url", title = title.trim(), artist = artist?.trim(), uri = Uri.parse(url.trim())))
     }
 
+    // ---- Music video (muted, in a corner of the karaoke screen) ----
+
+    /** True while the current song has a music video ready to show. */
+    var videoAvailable by mutableStateOf(false)
+        private set
+
+    /** The singer hid the video for now (the 🎬 button); comes back with the next song. */
+    var videoHidden by mutableStateOf(false)
+
+    private var videoPlayerOrNull: ExoPlayer? = null
+    private var videoJob: Job? = null
+    private var lastVideoSync = 0L
+
+    /** A second, silent player for the video, created the first time a song has one. */
+    val videoPlayer: ExoPlayer
+        get() = videoPlayerOrNull ?: ExoPlayer.Builder(getApplication())
+            .setMediaSourceFactory(DefaultMediaSourceFactory(KaraokeDataSourceFactory(getApplication()) { smb }))
+            .build()
+            .apply {
+                volume = 0f
+                // The sound comes from the song itself, so the video's audio isn't even decoded.
+                trackSelectionParameters = trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                    .build()
+            }
+            .also { videoPlayerOrNull = it }
+
+    /**
+     * Looks for a video for [song]: next to it with the same name, or in the music folder's
+     * `.videos` folder as `Artist - Title.mp4` (or named like the audio file).
+     */
+    private fun loadVideo(song: Song) {
+        stopVideo()
+        videoHidden = false
+        if (appearance.videoWindow == VideoWindow.Off || song.uri == null) return
+        val connection = smb ?: return
+        if (!song.id.startsWith("smb:")) return
+        videoJob = viewModelScope.launch {
+            val path = song.videoPath ?: withContext(Dispatchers.IO) {
+                val dir = dirOnMusicShare(networkFolder, networkFolder.path.trimEnd('\\', '/') + "\\$VIDEOS_FOLDER")
+                    ?: return@withContext null
+                val query = song.toQuery().cleaned()
+                val names = LyricsFileNames.candidates(query.artist, query.title, song.id.substringAfterLast('\\'), query.extraFileNames)
+                names.asSequence()
+                    .flatMap { name -> SmbConnection.VIDEO_EXTENSIONS.asSequence().map { "$dir\\$name.$it" } }
+                    .firstOrNull { runCatching { connection.exists(it) }.getOrDefault(false) }
+            } ?: return@launch
+            if (nowPlaying?.id != song.id) return@launch
+            videoPlayer.setMediaItem(MediaItem.fromUri(connection.uriFor(path)))
+            videoPlayer.prepare()
+            videoAvailable = true
+        }
+    }
+
+    private fun stopVideo() {
+        videoJob?.cancel()
+        videoAvailable = false
+        videoPlayerOrNull?.run {
+            stop()
+            clearMediaItems()
+        }
+    }
+
+    /**
+     * Keeps the video in step with the song: follows play/pause and jumps back into place when
+     * it drifts. Called often by the karaoke screen; does the work at most twice a second.
+     */
+    fun syncVideo(positionMs: Long, playing: Boolean) {
+        if (!videoAvailable) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastVideoSync < VIDEO_SYNC_INTERVAL_MS) return
+        lastVideoSync = now
+        val video = videoPlayerOrNull ?: return
+        if (video.playWhenReady != playing) video.playWhenReady = playing
+        val length = video.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: Long.MAX_VALUE
+        if (positionMs < length && abs(video.currentPosition - positionMs) > VIDEO_MAX_DRIFT_MS) video.seekTo(positionMs)
+    }
+
     // ---- Random play ----
 
     private var randomQueue: List<Song> = emptyList()
@@ -444,6 +526,7 @@ class KaraokeViewModel(app: Application) : AndroidViewModel(app) {
         manualError = null
         playbackError = null
         loadArtwork(song)
+        loadVideo(song)
         if (song.uri != null) {
             player.setMediaItem(MediaItem.fromUri(song.uri))
             player.prepare()
@@ -685,6 +768,9 @@ class KaraokeViewModel(app: Application) : AndroidViewModel(app) {
     private companion object {
         const val TAG = "KaraokeTV"
         const val TAGS_WAIT_MS = 2_500L
+        const val VIDEOS_FOLDER = ".videos"
+        const val VIDEO_SYNC_INTERVAL_MS = 500L
+        const val VIDEO_MAX_DRIFT_MS = 400L
         const val LIBRARY_INDEX_FILE = "library.json"
         const val TAG_READERS = 4
         const val TAG_CHUNK = 24
@@ -705,6 +791,7 @@ class KaraokeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun stop() {
+        stopVideo()
         stopRandom()
         upNext.clear()
         libraryFocusRequest = true
@@ -716,6 +803,7 @@ class KaraokeViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         player.release()
+        videoPlayerOrNull?.release()
         val connection = smb
         Thread { runCatching { connection?.close() } }.start()
     }

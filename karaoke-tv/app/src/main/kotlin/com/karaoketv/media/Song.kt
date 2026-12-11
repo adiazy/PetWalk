@@ -31,6 +31,8 @@ data class Song(
     val nameGuess: String? = null,
     /** Tags were read (or the file has none), so there's nothing left to read. */
     val tagsRead: Boolean = false,
+    /** Share-relative path of a music video next to the song (same name, video extension). */
+    val videoPath: String? = null,
 ) {
     fun toQuery() = LyricsQuery(title, artist, album, durationMs, path, extraFileNames = listOfNotNull(nameGuess))
 

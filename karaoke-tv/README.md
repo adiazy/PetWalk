@@ -35,6 +35,11 @@ username and password (`DOMAIN\user` works too). You can also hide music stored 
   keeps playing; picked songs go into **Up next** and play when the current one ends (or with
   **Next ⏭**). **🔀 Random: On** continues with random songs from the whole library after the
   current one; picked songs come first.
+- **Music videos (optional):** if a song has a video, either next to it with the same name
+  (`Song.flac` + `Song.mp4`) or in `Shared Music\.videos\Artist - Title.mp4`, it plays muted in a
+  square in the corner of the karaoke screen and follows the song. Size (Off/Small/Large) is in
+  **Look & feel**; **🎬 Video** on the karaoke screen hides it for the current song. MP4, MKV,
+  WebM, M4V and MOV are supported.
 - **🔀 Random** (top right of My music) plays songs in random order, one after another, from what's
   on screen: the whole library, the open artist or the open album. No repeats until all have
   played; **Next ⏭** (or the remote's next key) skips, Back stops.

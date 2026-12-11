@@ -218,6 +218,11 @@ class SmbConnection(
                         sizeBytes = entry.endOfFile,
                         modifiedMs = entry.lastWriteTime.toEpochMillis(),
                         nameGuess = LyricsFileNames.candidates(parsed.artist, parsed.title).firstOrNull(),
+                        videoPath = VIDEO_EXTENSIONS.firstOrNull { "$base.$it" in names }?.let { ext ->
+                            // Use the real spelling of the video's name from the folder listing.
+                            val video = entries.first { it.fileName.equals("$base.$ext", ignoreCase = true) }.fileName
+                            if (dir.isEmpty()) video else "$dir\\$video"
+                        },
                     )
                 }
             }
@@ -257,6 +262,7 @@ class SmbConnection(
     companion object {
         val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "wma")
         val LYRICS_EXTENSIONS = listOf("lrc", "txt")
+        val VIDEO_EXTENSIONS = listOf("mp4", "mkv", "webm", "m4v", "mov")
         private const val MAX_DEPTH = 8
     }
 }

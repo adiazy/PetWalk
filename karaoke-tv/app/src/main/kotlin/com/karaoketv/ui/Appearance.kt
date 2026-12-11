@@ -44,6 +44,13 @@ enum class UiScale(val label: String, val scale: Float) {
     Compact("70%", 0.7f),
 }
 
+/** The muted music video in the corner of the karaoke screen, when a song has one. */
+enum class VideoWindow(val label: String, val sizeDp: Int) {
+    Off("Off", 0),
+    Small("Small", 180),
+    Large("Large", 300),
+}
+
 enum class HighlightColor(val label: String, val color: Color) {
     Gold("Gold", com.karaoketv.ui.Gold),
     Pink("Pink", com.karaoketv.ui.Pink),
@@ -60,6 +67,7 @@ data class Appearance(
     /** Show the song's album art behind the lyrics when there is any. */
     val albumArtBackground: Boolean = true,
     val uiScale: UiScale = UiScale.Normal,
+    val videoWindow: VideoWindow = VideoWindow.Small,
 )
 
 val LocalAppearance = staticCompositionLocalOf { Appearance() }
@@ -75,6 +83,7 @@ class AppearanceStore(context: Context) {
         highlight = enumOr(prefs.getString(KEY_HIGHLIGHT, null), HighlightColor.Gold),
         albumArtBackground = prefs.getBoolean(KEY_ALBUM_ART, true),
         uiScale = enumOr(prefs.getString(KEY_UI_SCALE, null), UiScale.Normal),
+        videoWindow = enumOr(prefs.getString(KEY_VIDEO, null), VideoWindow.Small),
     )
 
     fun save(a: Appearance) {
@@ -85,6 +94,7 @@ class AppearanceStore(context: Context) {
             .putString(KEY_HIGHLIGHT, a.highlight.name)
             .putBoolean(KEY_ALBUM_ART, a.albumArtBackground)
             .putString(KEY_UI_SCALE, a.uiScale.name)
+            .putString(KEY_VIDEO, a.videoWindow.name)
             .apply()
     }
 
@@ -98,5 +108,6 @@ class AppearanceStore(context: Context) {
         const val KEY_HIGHLIGHT = "highlight"
         const val KEY_ALBUM_ART = "album_art_background"
         const val KEY_UI_SCALE = "ui_scale"
+        const val KEY_VIDEO = "video_window"
     }
 }

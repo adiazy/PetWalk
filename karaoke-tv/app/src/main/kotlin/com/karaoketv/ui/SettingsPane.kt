@@ -84,6 +84,11 @@ private fun SettingsContent(vm: KaraokeViewModel) {
             }
         }
         item {
+            OptionRow("Music video window (when a song has a video)", VideoWindow.entries, look.videoWindow, { it.label }) { choice ->
+                vm.updateAppearance { it.copy(videoWindow = choice) }
+            }
+        }
+        item {
             OptionRow("Highlight color", HighlightColor.entries, look.highlight, { it.label }) { choice ->
                 vm.updateAppearance { it.copy(highlight = choice) }
             }
