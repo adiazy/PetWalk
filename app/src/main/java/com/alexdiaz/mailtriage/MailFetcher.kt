@@ -21,6 +21,39 @@ import javax.mail.UIDFolder
  */
 object MailFetcher {
 
+    // ---- One connection at a time per account, with retry when the server drops it ----
+    private val accountLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+    /** True for "server hung up" errors (e.g. "* BYE IMAP4rev1 Server logging out"). */
+    private fun isConnectionDrop(e: Throwable): Boolean = generateSequence(e) { it.cause }.any { t ->
+        t is javax.mail.FolderClosedException || t is javax.mail.StoreClosedException ||
+            t is java.net.SocketException || t is java.net.SocketTimeoutException ||
+            t is java.io.EOFException ||
+            (t.message?.contains("BYE", ignoreCase = true) == true) ||
+            (t.message?.contains("connection", ignoreCase = true) == true)
+    }
+
+    /**
+     * Runs [block] holding this account's lock (servers like AOL/Yahoo reject too many
+     * connections at once) and retries up to 3 times if the server drops the connection.
+     * Every operation is safe to repeat (moves skip messages already gone).
+     */
+    private inline fun <T> withAccount(account: MailAccount, block: () -> T): T {
+        val lock = accountLocks.getOrPut(account.id) { Any() }
+        synchronized(lock) {
+            var attempt = 0
+            while (true) {
+                try {
+                    return block()
+                } catch (e: Exception) {
+                    attempt++
+                    if (attempt >= 3 || !isConnectionDrop(e)) throw e
+                    Thread.sleep(1500L * attempt)
+                }
+            }
+        }
+    }
+
     /**
      * @param secret app password, or an OAuth access token for Outlook (XOAUTH2).
      */
@@ -35,43 +68,45 @@ object MailFetcher {
         maxMessages: Int,
         knownKeys: Set<String>
     ): List<RawEmail> {
-        val store = connect(account, secret)
-        try {
-            val inbox = store.getFolder("INBOX") as IMAPFolder
-            inbox.open(Folder.READ_ONLY)
+        return withAccount(account) {
+            val store = connect(account, secret)
             try {
-                val total = inbox.messageCount
-                if (total <= 0) return emptyList()
-                val first = maxOf(1, total - maxMessages + 1)
-                val messages = inbox.getMessages(first, total)
+                val inbox = store.getFolder("INBOX") as IMAPFolder
+                inbox.open(Folder.READ_ONLY)
+                try {
+                    val total = inbox.messageCount
+                    if (total <= 0) return emptyList()
+                    val first = maxOf(1, total - maxMessages + 1)
+                    val messages = inbox.getMessages(first, total)
 
-                // One round trip for headers, flags and UIDs instead of one per email.
-                val fp = FetchProfile().apply {
-                    add(FetchProfile.Item.ENVELOPE)
-                    add(FetchProfile.Item.FLAGS)
-                    add(UIDFolder.FetchProfileItem.UID)
+                    // One round trip for headers, flags and UIDs instead of one per email.
+                    val fp = FetchProfile().apply {
+                        add(FetchProfile.Item.ENVELOPE)
+                        add(FetchProfile.Item.FLAGS)
+                        add(UIDFolder.FetchProfileItem.UID)
+                    }
+                    inbox.fetch(messages, fp)
+
+                    return messages.mapNotNull { msg ->
+                        runCatching {
+                            val key = "${account.id}:${inbox.getUID(msg)}"
+                            RawEmail(
+                                key = key,
+                                accountEmail = account.email,
+                                from = formatFrom(msg.from),
+                                subject = msg.subject ?: "(no subject)",
+                                dateMillis = (msg.receivedDate ?: msg.sentDate ?: Date()).time,
+                                body = if (key in knownKeys) "" else extractText(msg).take(2000),
+                                unread = !msg.isSet(Flags.Flag.SEEN)
+                            )
+                        }.getOrNull()
+                    }.sortedByDescending { it.dateMillis }
+                } finally {
+                    inbox.close(false)
                 }
-                inbox.fetch(messages, fp)
-
-                return messages.mapNotNull { msg ->
-                    runCatching {
-                        val key = "${account.id}:${inbox.getUID(msg)}"
-                        RawEmail(
-                            key = key,
-                            accountEmail = account.email,
-                            from = formatFrom(msg.from),
-                            subject = msg.subject ?: "(no subject)",
-                            dateMillis = (msg.receivedDate ?: msg.sentDate ?: Date()).time,
-                            body = if (key in knownKeys) "" else extractText(msg).take(2000),
-                            unread = !msg.isSet(Flags.Flag.SEEN)
-                        )
-                    }.getOrNull()
-                }.sortedByDescending { it.dateMillis }
             } finally {
-                inbox.close(false)
+                store.close()
             }
-        } finally {
-            store.close()
         }
     }
 
@@ -116,79 +151,85 @@ object MailFetcher {
 
     /** Downloads the attachments of one INBOX message (used when forwarding). */
     fun fetchAttachments(account: MailAccount, secret: String, uid: Long): List<Attachment> {
-        val store = connect(account, secret)
-        try {
-            val inbox = store.getFolder("INBOX") as IMAPFolder
-            inbox.open(Folder.READ_ONLY)
+        return withAccount(account) {
+            val store = connect(account, secret)
             try {
-                val msg = inbox.getMessageByUID(uid) ?: return emptyList()
-                val parts = mutableListOf<Part>()
-                collectAttachments(msg, parts)
-                return parts.map { p ->
-                    Attachment(
-                        name = javax.mail.internet.MimeUtility.decodeText(p.fileName),
-                        mimeType = p.contentType.substringBefore(';').trim().ifBlank { "application/octet-stream" },
-                        bytes = p.inputStream.use { it.readBytes() }
-                    )
+                val inbox = store.getFolder("INBOX") as IMAPFolder
+                inbox.open(Folder.READ_ONLY)
+                try {
+                    val msg = inbox.getMessageByUID(uid) ?: return emptyList()
+                    val parts = mutableListOf<Part>()
+                    collectAttachments(msg, parts)
+                    return parts.map { p ->
+                        Attachment(
+                            name = javax.mail.internet.MimeUtility.decodeText(p.fileName),
+                            mimeType = p.contentType.substringBefore(';').trim().ifBlank { "application/octet-stream" },
+                            bytes = p.inputStream.use { it.readBytes() }
+                        )
+                    }
+                } finally {
+                    inbox.close(false)
                 }
             } finally {
-                inbox.close(false)
+                store.close()
             }
-        } finally {
-            store.close()
         }
     }
 
     /** Saves a copy of a sent message to the account's Sent folder (for providers that don't do it). */
     fun appendToSent(account: MailAccount, secret: String, message: javax.mail.Message) {
-        val store = connect(account, secret)
-        try {
-            val all = store.defaultFolder.list("*")
-            val sent = all.firstOrNull { f ->
-                (f as? IMAPFolder)?.attributes?.any { it.equals("\\Sent", true) } == true
-            } ?: listOf("Sent", "Sent Items", "Sent Messages", "INBOX.Sent", "Enviados")
-                .firstNotNullOfOrNull { n -> all.firstOrNull { it.fullName.equals(n, true) } }
-            ?: return
-            message.setFlag(Flags.Flag.SEEN, true)
-            sent.appendMessages(arrayOf(message))
-        } finally {
-            store.close()
+        return withAccount(account) {
+            val store = connect(account, secret)
+            try {
+                val all = store.defaultFolder.list("*")
+                val sent = all.firstOrNull { f ->
+                    (f as? IMAPFolder)?.attributes?.any { it.equals("\\Sent", true) } == true
+                } ?: listOf("Sent", "Sent Items", "Sent Messages", "INBOX.Sent", "Enviados")
+                    .firstNotNullOfOrNull { n -> all.firstOrNull { it.fullName.equals(n, true) } }
+                ?: return
+                message.setFlag(Flags.Flag.SEEN, true)
+                sent.appendMessages(arrayOf(message))
+            } finally {
+                store.close()
+            }
         }
     }
 
     /** Reads the full message and marks it as read on the server. */
     fun fetchFull(account: MailAccount, secret: String, uid: Long): FullEmail {
-        val store = connect(account, secret)
-        try {
-            val inbox = store.getFolder("INBOX") as IMAPFolder
-            inbox.open(Folder.READ_WRITE)
+        return withAccount(account) {
+            val store = connect(account, secret)
             try {
-                val msg = inbox.getMessageByUID(uid)
-                    ?: throw IllegalStateException("This email is no longer in the inbox")
-                runCatching { msg.setFlag(Flags.Flag.SEEN, true) }
-                return FullEmail(
-                    from = formatFrom(msg.from),
-                    to = msg.getRecipients(Message.RecipientType.TO)
-                        ?.joinToString(", ") { formatFrom(arrayOf(it)) } ?: "",
-                    subject = msg.subject ?: "(no subject)",
-                    dateMillis = (msg.receivedDate ?: msg.sentDate ?: Date()).time,
-                    html = findPart(msg, "text/html"),
-                    text = findPart(msg, "text/plain") ?: "",
-                    replyTo = addrs(msg.replyTo).ifEmpty { addrs(msg.from) },
-                    toAddrs = addrs(msg.getRecipients(Message.RecipientType.TO)),
-                    ccAddrs = addrs(msg.getRecipients(Message.RecipientType.CC)),
-                    messageId = msg.getHeader("Message-ID")?.firstOrNull(),
-                    references = msg.getHeader("References")?.firstOrNull(),
-                    attachmentNames = runCatching {
-                        val parts = mutableListOf<Part>(); collectAttachments(msg, parts)
-                        parts.map { javax.mail.internet.MimeUtility.decodeText(it.fileName) }
-                    }.getOrDefault(emptyList())
-                )
+                val inbox = store.getFolder("INBOX") as IMAPFolder
+                inbox.open(Folder.READ_WRITE)
+                try {
+                    val msg = inbox.getMessageByUID(uid)
+                        ?: throw IllegalStateException("This email is no longer in the inbox")
+                    runCatching { msg.setFlag(Flags.Flag.SEEN, true) }
+                    return FullEmail(
+                        from = formatFrom(msg.from),
+                        to = msg.getRecipients(Message.RecipientType.TO)
+                            ?.joinToString(", ") { formatFrom(arrayOf(it)) } ?: "",
+                        subject = msg.subject ?: "(no subject)",
+                        dateMillis = (msg.receivedDate ?: msg.sentDate ?: Date()).time,
+                        html = findPart(msg, "text/html"),
+                        text = findPart(msg, "text/plain") ?: "",
+                        replyTo = addrs(msg.replyTo).ifEmpty { addrs(msg.from) },
+                        toAddrs = addrs(msg.getRecipients(Message.RecipientType.TO)),
+                        ccAddrs = addrs(msg.getRecipients(Message.RecipientType.CC)),
+                        messageId = msg.getHeader("Message-ID")?.firstOrNull(),
+                        references = msg.getHeader("References")?.firstOrNull(),
+                        attachmentNames = runCatching {
+                            val parts = mutableListOf<Part>(); collectAttachments(msg, parts)
+                            parts.map { javax.mail.internet.MimeUtility.decodeText(it.fileName) }
+                        }.getOrDefault(emptyList())
+                    )
+                } finally {
+                    inbox.close(false)
+                }
             } finally {
-                inbox.close(false)
+                store.close()
             }
-        } finally {
-            store.close()
         }
     }
 
@@ -203,17 +244,19 @@ object MailFetcher {
 
     /** Marks one INBOX message read (or unread) on the server. */
     fun setSeen(account: MailAccount, secret: String, uid: Long, seen: Boolean) {
-        val store = connect(account, secret)
-        try {
-            val inbox = store.getFolder("INBOX") as IMAPFolder
-            inbox.open(Folder.READ_WRITE)
+        return withAccount(account) {
+            val store = connect(account, secret)
             try {
-                inbox.getMessageByUID(uid)?.setFlag(Flags.Flag.SEEN, seen)
+                val inbox = store.getFolder("INBOX") as IMAPFolder
+                inbox.open(Folder.READ_WRITE)
+                try {
+                    inbox.getMessageByUID(uid)?.setFlag(Flags.Flag.SEEN, seen)
+                } finally {
+                    inbox.close(false)
+                }
             } finally {
-                inbox.close(false)
+                store.close()
             }
-        } finally {
-            store.close()
         }
     }
 
@@ -249,39 +292,41 @@ object MailFetcher {
         account: MailAccount, secret: String, entries: List<SpamEntry>,
         progress: (Int, Int) -> Unit
     ): List<SpamHit> {
-        val store = connect(account, secret)
-        try {
-            val inbox = store.getFolder("INBOX") as IMAPFolder
-            inbox.open(Folder.READ_ONLY)
+        return withAccount(account) {
+            val store = connect(account, secret)
             try {
-                val total = inbox.messageCount
-                val hits = mutableListOf<SpamHit>()
-                var start = 1
-                while (start <= total) {
-                    val end = minOf(total, start + 499)
-                    val batch = inbox.getMessages(start, end)
-                    inbox.fetch(batch, FetchProfile().apply {
-                        add(FetchProfile.Item.ENVELOPE)
-                        add(UIDFolder.FetchProfileItem.UID)
-                    })
-                    batch.forEach { m ->
-                        runCatching {
-                            val from = formatFrom(m.from)
-                            val subject = m.subject ?: ""
-                            SpamList.match(entries, from, subject)?.let { e ->
-                                hits += SpamHit(inbox.getUID(m), from, subject, e.id)
+                val inbox = store.getFolder("INBOX") as IMAPFolder
+                inbox.open(Folder.READ_ONLY)
+                try {
+                    val total = inbox.messageCount
+                    val hits = mutableListOf<SpamHit>()
+                    var start = 1
+                    while (start <= total) {
+                        val end = minOf(total, start + 499)
+                        val batch = inbox.getMessages(start, end)
+                        inbox.fetch(batch, FetchProfile().apply {
+                            add(FetchProfile.Item.ENVELOPE)
+                            add(UIDFolder.FetchProfileItem.UID)
+                        })
+                        batch.forEach { m ->
+                            runCatching {
+                                val from = formatFrom(m.from)
+                                val subject = m.subject ?: ""
+                                SpamList.match(entries, from, subject)?.let { e ->
+                                    hits += SpamHit(inbox.getUID(m), from, subject, e.id)
+                                }
                             }
                         }
+                        progress(end, total)
+                        start = end + 1
                     }
-                    progress(end, total)
-                    start = end + 1
+                    return hits
+                } finally {
+                    inbox.close(false)
                 }
-                return hits
             } finally {
-                inbox.close(false)
+                store.close()
             }
-        } finally {
-            store.close()
         }
     }
 
@@ -290,71 +335,75 @@ object MailFetcher {
 
     /** Counts emails per sender address across the whole INBOX (sender + subject + date only). */
     fun scanSenders(account: MailAccount, secret: String, progress: (Int, Int) -> Unit): List<SenderCount> {
-        val store = connect(account, secret)
-        try {
-            val inbox = store.getFolder("INBOX") as IMAPFolder
-            inbox.open(Folder.READ_ONLY)
+        return withAccount(account) {
+            val store = connect(account, secret)
             try {
-                val total = inbox.messageCount
-                val map = mutableMapOf<String, SenderCount>()
-                var start = 1
-                while (start <= total) {
-                    val end = minOf(total, start + 499)
-                    val batch = inbox.getMessages(start, end)
-                    inbox.fetch(batch, FetchProfile().apply { add(FetchProfile.Item.ENVELOPE) })
-                    batch.forEach { m ->
-                        runCatching {
-                            val a = m.from?.firstOrNull() as? InternetAddress ?: return@runCatching
-                            val addr = a.address?.lowercase() ?: return@runCatching
-                            val date = (m.receivedDate ?: m.sentDate)?.time ?: 0L
-                            val sc = map.getOrPut(addr) { SenderCount(addr, a.personal ?: "", 0, "", 0L) }
-                            sc.count++
-                            if (date >= sc.latestDate) { sc.latestDate = date; sc.latestSubject = m.subject ?: "" }
+                val inbox = store.getFolder("INBOX") as IMAPFolder
+                inbox.open(Folder.READ_ONLY)
+                try {
+                    val total = inbox.messageCount
+                    val map = mutableMapOf<String, SenderCount>()
+                    var start = 1
+                    while (start <= total) {
+                        val end = minOf(total, start + 499)
+                        val batch = inbox.getMessages(start, end)
+                        inbox.fetch(batch, FetchProfile().apply { add(FetchProfile.Item.ENVELOPE) })
+                        batch.forEach { m ->
+                            runCatching {
+                                val a = m.from?.firstOrNull() as? InternetAddress ?: return@runCatching
+                                val addr = a.address?.lowercase() ?: return@runCatching
+                                val date = (m.receivedDate ?: m.sentDate)?.time ?: 0L
+                                val sc = map.getOrPut(addr) { SenderCount(addr, a.personal ?: "", 0, "", 0L) }
+                                sc.count++
+                                if (date >= sc.latestDate) { sc.latestDate = date; sc.latestSubject = m.subject ?: "" }
+                            }
                         }
+                        progress(end, total)
+                        start = end + 1
                     }
-                    progress(end, total)
-                    start = end + 1
+                    return map.values.toList()
+                } finally {
+                    inbox.close(false)
                 }
-                return map.values.toList()
             } finally {
-                inbox.close(false)
+                store.close()
             }
-        } finally {
-            store.close()
         }
     }
 
     /** Moves many INBOX messages to Spam/Junk in batches. Returns how many were moved. */
     fun bulkMoveToSpam(account: MailAccount, secret: String, uids: List<Long>, progress: (Int, Int) -> Unit): Int {
-        if (uids.isEmpty()) return 0
-        val store = connect(account, secret)
-        try {
-            val dest = findJunk(store) ?: findTrash(store)
-                ?: throw IllegalStateException("Couldn't find a Spam or Trash folder")
-            val inbox = store.getFolder("INBOX") as IMAPFolder
-            inbox.open(Folder.READ_WRITE)
-            var moved = 0
+        return withAccount(account) {
+            if (uids.isEmpty()) return 0
+            val store = connect(account, secret)
             try {
-                uids.chunked(200).forEach { chunk ->
-                    val msgs = inbox.getMessagesByUID(chunk.toLongArray()).filterNotNull().toTypedArray()
-                    if (msgs.isNotEmpty()) {
-                        try {
-                            inbox.moveMessages(msgs, dest)
-                        } catch (e: Exception) {
-                            inbox.copyMessages(msgs, dest)
-                            msgs.forEach { it.setFlag(Flags.Flag.DELETED, true) }
-                            inbox.expunge(msgs)
+                val dest = findJunk(store) ?: findTrash(store)
+                    ?: throw IllegalStateException("Couldn't find a Spam or Trash folder")
+                val inbox = store.getFolder("INBOX") as IMAPFolder
+                inbox.open(Folder.READ_WRITE)
+                var moved = 0
+                try {
+                    uids.chunked(200).forEach { chunk ->
+                        val msgs = inbox.getMessagesByUID(chunk.toLongArray()).filterNotNull().toTypedArray()
+                        if (msgs.isNotEmpty()) {
+                            try {
+                                inbox.moveMessages(msgs, dest)
+                            } catch (e: Exception) {
+                                inbox.copyMessages(msgs, dest)
+                                msgs.forEach { it.setFlag(Flags.Flag.DELETED, true) }
+                                inbox.expunge(msgs)
+                            }
+                            moved += msgs.size
                         }
-                        moved += msgs.size
+                        progress(moved, uids.size)
                     }
-                    progress(moved, uids.size)
+                } finally {
+                    if (inbox.isOpen) inbox.close(false)
                 }
+                return moved
             } finally {
-                if (inbox.isOpen) inbox.close(false)
+                store.close()
             }
-            return moved
-        } finally {
-            store.close()
         }
     }
 
@@ -384,41 +433,45 @@ object MailFetcher {
         }
 
     private fun move(account: MailAccount, secret: String, uid: Long, target: (Store) -> Folder) {
-        val store = connect(account, secret)
-        try {
-            val inbox = store.getFolder("INBOX") as IMAPFolder
-            inbox.open(Folder.READ_WRITE)
+        return withAccount(account) {
+            val store = connect(account, secret)
             try {
-                val msg = inbox.getMessageByUID(uid) ?: return   // already gone
-                val dest = target(store)
+                val inbox = store.getFolder("INBOX") as IMAPFolder
+                inbox.open(Folder.READ_WRITE)
                 try {
-                    inbox.moveMessages(arrayOf(msg), dest)        // IMAP MOVE
-                } catch (e: Exception) {
-                    inbox.copyMessages(arrayOf(msg), dest)        // older servers
-                    msg.setFlag(Flags.Flag.DELETED, true)
-                    inbox.expunge(arrayOf(msg))
+                    val msg = inbox.getMessageByUID(uid) ?: return   // already gone
+                    val dest = target(store)
+                    try {
+                        inbox.moveMessages(arrayOf(msg), dest)        // IMAP MOVE
+                    } catch (e: Exception) {
+                        inbox.copyMessages(arrayOf(msg), dest)        // older servers
+                        msg.setFlag(Flags.Flag.DELETED, true)
+                        inbox.expunge(arrayOf(msg))
+                    }
+                } finally {
+                    if (inbox.isOpen) inbox.close(false)
                 }
             } finally {
-                if (inbox.isOpen) inbox.close(false)
+                store.close()
             }
-        } finally {
-            store.close()
         }
     }
 
     /** Folders (Gmail: labels) a message can be moved into, excluding the inbox itself. */
     fun listFolders(account: MailAccount, secret: String): List<String> {
-        val store = connect(account, secret)
-        try {
-            return store.defaultFolder.list("*")
-                .filter { f ->
-                    !f.fullName.equals("INBOX", ignoreCase = true) &&
-                        runCatching { (f.type and Folder.HOLDS_MESSAGES) != 0 }.getOrDefault(false)
-                }
-                .map { it.fullName }
-                .sortedWith(compareBy<String> { it.startsWith("[") }.thenBy { it.lowercase() })
-        } finally {
-            store.close()
+        return withAccount(account) {
+            val store = connect(account, secret)
+            try {
+                return store.defaultFolder.list("*")
+                    .filter { f ->
+                        !f.fullName.equals("INBOX", ignoreCase = true) &&
+                            runCatching { (f.type and Folder.HOLDS_MESSAGES) != 0 }.getOrDefault(false)
+                    }
+                    .map { it.fullName }
+                    .sortedWith(compareBy<String> { it.startsWith("[") }.thenBy { it.lowercase() })
+            } finally {
+                store.close()
+            }
         }
     }
 

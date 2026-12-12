@@ -397,7 +397,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             RuleAction.DELETE -> "Couldn't delete: "
                             RuleAction.ARCHIVE -> "Couldn't archive: "
                             else -> "Couldn't move: "
-                        } + ex.message)
+                        } + friendlyError(ex))
                 }
             } finally {
                 pendingDeletes.remove(e.key)
@@ -411,6 +411,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         job.cancel()
         cache[key] = e
         _state.update { it.copy(emails = sorted(cache.values)) }
+    }
+
+    /** Turns raw mail-server errors into something readable. */
+    private fun friendlyError(e: Exception): String {
+        val m = e.message.orEmpty()
+        return when {
+            m.contains("BYE", true) || m.contains("connection", true) ->
+                "the mail server kept dropping the connection. The email is back in your list; try again in a minute."
+            m.contains("AUTHENTICATIONFAILED", true) || m.contains("LOGIN failed", true) ->
+                "the account's password was rejected. Check the app password under Accounts."
+            else -> m
+        }
     }
 
     companion object {
