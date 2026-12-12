@@ -110,6 +110,44 @@ object MailFetcher {
         }
     }
 
+    /** Re-reads specific INBOX emails (with body text) for re-summarizing. Missing ones are skipped. */
+    fun fetchByUids(account: MailAccount, secret: String, uids: List<Long>): List<RawEmail> {
+        return withAccount(account) {
+            val store = connect(account, secret)
+            try {
+                val inbox = store.getFolder("INBOX") as IMAPFolder
+                inbox.open(Folder.READ_ONLY)
+                try {
+                    val out = mutableListOf<RawEmail>()
+                    uids.chunked(100).forEach { chunk ->
+                        val msgs = inbox.getMessagesByUID(chunk.toLongArray()).filterNotNull().toTypedArray()
+                        inbox.fetch(msgs, FetchProfile().apply {
+                            add(FetchProfile.Item.ENVELOPE); add(FetchProfile.Item.FLAGS); add(UIDFolder.FetchProfileItem.UID)
+                        })
+                        msgs.forEach { msg ->
+                            runCatching {
+                                out += RawEmail(
+                                    key = "${account.id}:${inbox.getUID(msg)}",
+                                    accountEmail = account.email,
+                                    from = formatFrom(msg.from),
+                                    subject = msg.subject ?: "(no subject)",
+                                    dateMillis = (msg.receivedDate ?: msg.sentDate ?: Date()).time,
+                                    body = extractText(msg).take(2000),
+                                    unread = !msg.isSet(Flags.Flag.SEEN)
+                                )
+                            }
+                        }
+                    }
+                    out
+                } finally {
+                    inbox.close(false)
+                }
+            } finally {
+                store.close()
+            }
+        }
+    }
+
     /** Full content of one message, for the reader screen. */
     data class FullEmail(
         val from: String,

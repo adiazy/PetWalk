@@ -53,6 +53,10 @@ object Rules {
 /** Sends emails to Claude in batches; returns category, priority and summary for each. */
 class ClaudeTriage(private val apiKey: String, private val model: String) {
 
+    /** Tokens used by this client so far (for showing the real cost). */
+    @Volatile var inputTokens = 0L
+    @Volatile var outputTokens = 0L
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
@@ -99,6 +103,9 @@ class ClaudeTriage(private val apiKey: String, private val model: String) {
                 val msg = runCatching { JSONObject(body).getJSONObject("error").getString("message") }
                     .getOrDefault(body.take(200))
                 throw RuntimeException("Claude API ${resp.code}: $msg")
+            }
+            JSONObject(body).optJSONObject("usage")?.let { u ->
+                inputTokens += u.optLong("input_tokens"); outputTokens += u.optLong("output_tokens")
             }
             val content = JSONObject(body).getJSONArray("content")
             buildString {
@@ -180,6 +187,9 @@ class ClaudeTriage(private val apiKey: String, private val model: String) {
                 }.getOrDefault(body.take(200))
                 throw RuntimeException("Claude API ${resp.code}: $msg")
             }
+            JSONObject(body).optJSONObject("usage")?.let { u ->
+                inputTokens += u.optLong("input_tokens"); outputTokens += u.optLong("output_tokens")
+            }
             val content = JSONObject(body).getJSONArray("content")
             buildString {
                 for (i in 0 until content.length()) {
@@ -208,5 +218,26 @@ class ClaudeTriage(private val apiKey: String, private val model: String) {
                 unread = e.unread
             )
         }
+    }
+}
+
+
+/** Claude API prices (USD per million tokens, prompts under 100K tokens), checked Dec 2026. */
+object Pricing {
+    fun perMTok(model: String): Pair<Double, Double>? = when {
+        model.contains("haiku-5-5") -> 0.10 to 0.50
+        model.contains("sonnet-5-5") -> 2.0 to 10.0
+        model.contains("opus-5-5") -> 4.0 to 20.0
+        model.contains("haiku-4-5") -> 1.0 to 5.0
+        else -> null
+    }
+
+    fun cost(model: String, input: Long, output: Long): Double? =
+        perMTok(model)?.let { (i, o) -> input * i / 1_000_000 + output * o / 1_000_000 }
+
+    fun format(usd: Double): String = when {
+        usd < 0.01 -> "less than 1 cent"
+        usd < 1.0 -> "about ${"%.0f".format(usd * 100)} cents".replace("about 1 cents", "about 1 cent")
+        else -> "about $" + "%.2f".format(usd)
     }
 }

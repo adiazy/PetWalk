@@ -156,6 +156,7 @@ private fun App(vm: MainViewModel = viewModel()) {
     }
 
     state.cleanup?.let { c -> CleanupDialog(c, state, vm) }
+    state.resummarize?.let { r -> ResummarizeDialog(r, vm) }
 
     var showMove by remember { mutableStateOf(false) }
     if (reader == null) showMove = false
@@ -1004,6 +1005,61 @@ private fun shareCsv(ctx: android.content.Context, csv: String) {
     ctx.startActivity(Intent.createChooser(send, "Share sender report"))
 }
 
+// ------------------------------------------------------------------ Re-summarize
+
+@Composable
+private fun ResummarizeDialog(r: ResummarizeState, vm: MainViewModel) {
+    val running = r.phase == ResummarizeState.Phase.RUNNING
+    AlertDialog(
+        onDismissRequest = { if (!running) vm.closeResummarize() },
+        title = {
+            Text(when (r.phase) {
+                ResummarizeState.Phase.ESTIMATE -> "Re-summarize with Claude"
+                ResummarizeState.Phase.RUNNING -> "Summarizing…"
+                ResummarizeState.Phase.DONE -> "Done"
+            })
+        },
+        text = {
+            Column {
+                when (r.phase) {
+                    ResummarizeState.Phase.ESTIMATE -> {
+                        Text(r.estimate)
+                        if (r.count > 0) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "The app downloads each email's text again and sends it to Claude in batches. " +
+                                    "Categories you changed by hand are kept. Today's digest is rewritten at the end.",
+                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                    }
+                    ResummarizeState.Phase.RUNNING -> {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(8.dp))
+                        Text(r.progress, style = MaterialTheme.typography.bodySmall)
+                    }
+                    ResummarizeState.Phase.DONE -> Text(r.result)
+                }
+                r.errors.forEach { Text(it, color = Color(0xFFD32F2F), style = MaterialTheme.typography.bodySmall) }
+            }
+        },
+        confirmButton = {
+            when (r.phase) {
+                ResummarizeState.Phase.ESTIMATE ->
+                    if (r.count > 0) Button(onClick = vm::confirmResummarize) { Text("Summarize ${r.count}") }
+                    else TextButton(onClick = vm::closeResummarize) { Text("Close") }
+                ResummarizeState.Phase.DONE -> TextButton(onClick = vm::closeResummarize) { Text("Close") }
+                else -> {}
+            }
+        },
+        dismissButton = {
+            if (r.phase == ResummarizeState.Phase.ESTIMATE && r.count > 0) {
+                TextButton(onClick = vm::closeResummarize) { Text("Cancel") }
+            }
+        }
+    )
+}
+
 // ------------------------------------------------------------------ Whole-inbox cleanup
 
 @Composable
@@ -1388,6 +1444,15 @@ private fun SettingsScreen(
                 )
             )
         }) { Text("Save") }
+
+        val previews = state.emails.count { !it.aiSummarized }
+        OutlinedButton(onClick = vm::startResummarize, enabled = state.settings.claudeApiKey.isNotBlank()) {
+            Text("Re-summarize emails without a Claude summary ($previews)")
+        }
+        Text(
+            "Shows the estimated cost first; nothing is sent until you confirm.",
+            style = MaterialTheme.typography.labelSmall
+        )
 
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {

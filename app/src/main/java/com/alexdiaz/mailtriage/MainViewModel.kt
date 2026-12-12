@@ -69,6 +69,18 @@ data class DigestState(
     val error: String? = null
 )
 
+/** Re-summarize: estimate first, you confirm, then it runs. */
+data class ResummarizeState(
+    val phase: Phase = Phase.ESTIMATE,
+    val count: Int = 0,
+    val estimate: String = "",
+    val progress: String = "",
+    val result: String = "",
+    val errors: List<String> = emptyList()
+) {
+    enum class Phase { ESTIMATE, RUNNING, DONE }
+}
+
 enum class ComposeMode(val title: String) { REPLY("Reply"), REPLY_ALL("Reply all"), FORWARD("Forward") }
 
 data class ComposeState(
@@ -99,7 +111,8 @@ data class UiState(
     val compose: ComposeState? = null,
     val cleanup: CleanupState? = null,
     val report: ReportState? = null,
-    val digest: DigestState = DigestState()
+    val digest: DigestState = DigestState(),
+    val resummarize: ResummarizeState? = null
 )
 
 /** Emails the app handled on its own during a refresh (shown with an Undo bar). */
@@ -673,6 +686,88 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
 
 
+
+
+    // ---------- Re-summarize emails that only have a preview ----------
+    private var resummarizeJob: Job? = null
+
+    /** Opens the estimate: how many emails and roughly what it will cost. Nothing is sent yet. */
+    fun startResummarize() {
+        val st = _state.value
+        val todo = cache.values.filter { !it.aiSummarized }
+        val model = st.settings.claudeModel
+        // Each email: up to ~1,200 characters of body + sender/subject (~400 tokens) plus its
+        // share of the instructions (~30 tokens); Claude replies with ~70 tokens per email.
+        val inTok = todo.size * 430L
+        val outTok = todo.size * 70L
+        val cost = Pricing.cost(model, inTok, outTok)
+        val estimate = when {
+            st.settings.claudeApiKey.isBlank() -> "Add your Claude API key in Settings first."
+            todo.isEmpty() -> "Every loaded email already has a Claude summary."
+            else -> "${todo.size} emails · about ${"%,d".format(inTok)} tokens in and ${"%,d".format(outTok)} out " +
+                "with $model.\nEstimated cost: " + (cost?.let { Pricing.format(it) } ?: "unknown for this model")
+        }
+        _state.update { it.copy(resummarize = ResummarizeState(count = todo.size, estimate = estimate)) }
+    }
+
+    fun confirmResummarize() {
+        val st = _state.value
+        val r = st.resummarize ?: return
+        if (r.phase != ResummarizeState.Phase.ESTIMATE || r.count == 0 || st.settings.claudeApiKey.isBlank()) return
+        val todo = cache.values.filter { !it.aiSummarized }
+        _state.update { it.copy(resummarize = r.copy(phase = ResummarizeState.Phase.RUNNING, progress = "Getting email text…")) }
+        resummarizeJob = viewModelScope.launch {
+            val errors = mutableListOf<String>()
+            val claude = ClaudeTriage(st.settings.claudeApiKey, st.settings.claudeModel)
+            var done = 0
+            for (acct in st.accounts) {
+                val mine = todo.filter { it.key.startsWith("${acct.id}:") }
+                if (mine.isEmpty()) continue
+                try {
+                    val secret = secretFor(acct)
+                    val raws = withContext(Dispatchers.IO) { MailFetcher.fetchByUids(acct, secret, mine.map { uidFor(it.key) }) }
+                    raws.chunked(15).forEach { batch ->
+                        val triaged = withContext(Dispatchers.IO) { claude.triage(batch) }
+                        triaged.forEach { t ->
+                            val old = cache[t.key] ?: return@forEach
+                            // Keep a category you set by hand (a learned re-sort for this sender/subject).
+                            val manual = rules[Learning.keyFor(old.from, old.subject)]?.action == RuleAction.CATEGORY
+                            cache[t.key] = if (manual) t.copy(category = old.category, priority = old.priority, unread = old.unread)
+                                           else t.copy(unread = old.unread)
+                        }
+                        done += batch.size
+                        _state.update { s2 ->
+                            s2.copy(
+                                emails = sorted(cache.values),
+                                resummarize = s2.resummarize?.copy(progress = "Summarized $done of ${todo.size}")
+                            )
+                        }
+                    }
+                } catch (e: Exception) {
+                    errors += "${acct.email}: ${e.message}"
+                }
+            }
+            withContext(Dispatchers.IO) { store.saveCache(cache.values) }
+            val actual = Pricing.cost(st.settings.claudeModel, claude.inputTokens, claude.outputTokens)
+            _state.update {
+                it.copy(
+                    emails = sorted(cache.values),
+                    resummarize = it.resummarize?.copy(
+                        phase = ResummarizeState.Phase.DONE, progress = "", errors = errors,
+                        result = "Summarized $done emails. Actual cost: " +
+                            (actual?.let { c -> Pricing.format(c) } ?: "${claude.inputTokens} tokens in, ${claude.outputTokens} out") +
+                            " (${"%,d".format(claude.inputTokens)} tokens in, ${"%,d".format(claude.outputTokens)} out)."
+                    )
+                )
+            }
+            updateDigest(force = true)
+        }
+    }
+
+    fun closeResummarize() {
+        if (_state.value.resummarize?.phase == ResummarizeState.Phase.RUNNING) return
+        _state.update { it.copy(resummarize = null) }
+    }
 
     // ---------- Daily digest ----------
     /** Writes the "Today" digest. Without [force], only if today's hasn't been written yet. */
