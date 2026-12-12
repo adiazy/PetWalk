@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -279,6 +280,10 @@ private fun InboxScreen(
             }
         }
 
+        if (state.settings.dailyDigest && state.settings.claudeApiKey.isNotBlank()) {
+            DigestCard(state.digest, onUpdate = { vm.updateDigest(force = true) })
+        }
+
         Row(
             Modifier.padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -342,6 +347,60 @@ private fun InboxScreen(
 /** Color of the account an email belongs to (gray if the account was removed). */
 private fun accountColor(accounts: List<MailAccount>, key: String): Color =
     accounts.firstOrNull { key.startsWith("${it.id}:") }?.let { Color(it.color) } ?: Color(0xFF9E9E9E)
+
+/** The "Today" digest card: collapsible, with an Update button. */
+@Composable
+private fun DigestCard(d: DigestState, onUpdate: () -> Unit) {
+    val today = remember { SpamList.today() }
+    var open by rememberSaveable(d.generatedAt) { mutableStateOf(d.day == today) }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    Card(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Row(Modifier.clickable { open = !open }, verticalAlignment = Alignment.CenterVertically) {
+                Text("Today", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                if (d.loading) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(
+                    when {
+                        d.loading -> "Writing…"
+                        d.generatedAt == 0L -> ""
+                        d.day != today -> "from " + DateUtils.formatDateTime(ctx, d.generatedAt, DateUtils.FORMAT_SHOW_DATE)
+                        else -> DateUtils.formatDateTime(ctx, d.generatedAt, DateUtils.FORMAT_SHOW_TIME)
+                    },
+                    style = MaterialTheme.typography.labelSmall
+                )
+                Text(if (open) "  ▲" else "  ▼", style = MaterialTheme.typography.labelSmall)
+            }
+            if (open) {
+                Spacer(Modifier.height(6.dp))
+                when {
+                    d.text.isNotBlank() -> d.text.lines().filter { it.isNotBlank() }.forEach { line ->
+                        val header = line.trimEnd().endsWith(":") && !line.trimStart().startsWith("•")
+                        Text(
+                            line.trim(),
+                            style = if (header) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodySmall,
+                            fontWeight = if (header) FontWeight.Bold else FontWeight.Normal,
+                            modifier = Modifier.padding(top = if (header) 6.dp else 1.dp)
+                        )
+                    }
+                    !d.loading -> Text(
+                        "Tap Refresh, or Update below, to get today's summary.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                d.error?.let { Text("Couldn't write the digest: $it", color = Color(0xFFD32F2F), style = MaterialTheme.typography.bodySmall) }
+                TextButton(onClick = onUpdate, enabled = !d.loading, contentPadding = PaddingValues(0.dp)) {
+                    Text("Update")
+                }
+            }
+        }
+    }
+}
 
 private fun priorityColor(p: Int) = when (p) {
     1 -> Color(0xFFD32F2F)
@@ -1281,6 +1340,7 @@ private fun SettingsScreen(
     var clientId by remember(state.settings) { mutableStateOf(state.settings.azureClientId) }
     var max by remember(state.settings) { mutableStateOf(state.settings.maxPerAccount.toString()) }
     var autoLearn by remember(state.settings) { mutableStateOf(state.settings.autoLearn) }
+    var dailyDigest by remember(state.settings) { mutableStateOf(state.settings.dailyDigest) }
     var learnAfter by remember(state.settings) { mutableStateOf(state.settings.learnAfter.toString()) }
 
     Column(
@@ -1323,10 +1383,24 @@ private fun SettingsScreen(
                     azureClientId = clientId,
                     maxPerAccount = max.toIntOrNull()?.coerceIn(10, 1000) ?: 200,
                     autoLearn = autoLearn,
-                    learnAfter = learnAfter.toIntOrNull()?.coerceIn(1, 10) ?: 2
+                    learnAfter = learnAfter.toIntOrNull()?.coerceIn(1, 10) ?: 2,
+                    dailyDigest = dailyDigest
                 )
             )
         }) { Text("Save") }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Daily digest", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "A short \"Today\" summary at the top of the inbox, written by Claude on your first Refresh each day. Needs the API key.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Switch(checked = dailyDigest, onCheckedChange = { dailyDigest = it })
+        }
+        Text("Tap Save after changing this.", style = MaterialTheme.typography.labelSmall)
 
         HorizontalDivider()
         Text("Spam list", style = MaterialTheme.typography.titleMedium)

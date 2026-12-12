@@ -60,6 +60,15 @@ data class ReportState(
     val busy: String? = null              // "Moving emails from x.com to Spam…"
 )
 
+/** The "Today" card at the top of the inbox. */
+data class DigestState(
+    val text: String = "",
+    val day: String = "",           // yyyy-MM-dd it was written for
+    val generatedAt: Long = 0L,
+    val loading: Boolean = false,
+    val error: String? = null
+)
+
 enum class ComposeMode(val title: String) { REPLY("Reply"), REPLY_ALL("Reply all"), FORWARD("Forward") }
 
 data class ComposeState(
@@ -89,7 +98,8 @@ data class UiState(
     val spamList: List<SpamEntry> = emptyList(),
     val compose: ComposeState? = null,
     val cleanup: CleanupState? = null,
-    val report: ReportState? = null
+    val report: ReportState? = null,
+    val digest: DigestState = DigestState()
 )
 
 /** Emails the app handled on its own during a refresh (shown with an Undo bar). */
@@ -122,6 +132,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             cache = store.loadCache().toMutableMap()
             rules = store.loadRules().toMutableMap()
             spamList = store.loadSpamList().toMutableList()
+            val (dText, dDay, dAt) = store.loadDigest()
             var accts = store.loadAccounts()
             if (accts.any { it.color == 0L }) {           // give existing accounts a color once
                 val used = mutableListOf<Long>()
@@ -139,7 +150,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     emails = sorted(cache.values),
                     lastRefresh = store.lastRefresh(),
                     rules = sortedRules(),
-                    spamList = spamList.toList()
+                    spamList = spamList.toList(),
+                    digest = DigestState(text = dText, day = dDay, generatedAt = dAt)
                 )
             }
         }
@@ -625,6 +637,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
 
+            updateDigest()
+
             if (autoOut.isNotEmpty() || spamOut.isNotEmpty()) {
                 autoOut.forEach { (e, r) ->
                     moveOut(e, r.action, r.folder, auto = true, undoMs = AUTO_UNDO_WINDOW_MS)
@@ -658,6 +672,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
 
+
+
+    // ---------- Daily digest ----------
+    /** Writes the "Today" digest. Without [force], only if today's hasn't been written yet. */
+    fun updateDigest(force: Boolean = false) {
+        val st = _state.value
+        if (!st.settings.dailyDigest || st.settings.claudeApiKey.isBlank() || st.digest.loading) return
+        val today = SpamList.today()
+        if (!force && st.digest.day == today && st.digest.text.isNotBlank()) return
+        val items = cache.values.filter { it.category != Category.NOISE }
+            .sortedWith(compareBy<TriagedEmail> { it.priority }.thenByDescending { it.dateMillis })
+            .take(80)
+        if (items.isEmpty()) return
+        _state.update { it.copy(digest = it.digest.copy(loading = true, error = null)) }
+        viewModelScope.launch {
+            try {
+                val text = withContext(Dispatchers.IO) {
+                    ClaudeTriage(st.settings.claudeApiKey, st.settings.claudeModel)
+                        .digest(items, st.accounts.size > 1,
+                            java.text.SimpleDateFormat("EEEE, MMMM d, yyyy", java.util.Locale.US).format(Date()))
+                }
+                val now = System.currentTimeMillis()
+                withContext(Dispatchers.IO) { store.saveDigest(text, today, now) }
+                _state.update { it.copy(digest = DigestState(text = text, day = today, generatedAt = now)) }
+            } catch (e: Exception) {
+                _state.update { it.copy(digest = it.digest.copy(loading = false, error = e.message)) }
+            }
+        }
+    }
 
     // ---------- Sender report ----------
     private var reportJob: Job? = null

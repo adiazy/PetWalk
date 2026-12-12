@@ -40,7 +40,8 @@ class SecureStore(context: Context) {
         azureClientId = prefs.getString("azureClientId", "") ?: "",
         maxPerAccount = prefs.getInt("perAccount", 200),
         autoLearn = prefs.getBoolean("autoLearn", true),
-        learnAfter = prefs.getInt("learnAfter", 2)
+        learnAfter = prefs.getInt("learnAfter", 2),
+        dailyDigest = prefs.getBoolean("dailyDigest", true)
     )
 
     fun saveSettings(s: AppSettings) {
@@ -51,6 +52,7 @@ class SecureStore(context: Context) {
             .putInt("perAccount", s.maxPerAccount)
             .putBoolean("autoLearn", s.autoLearn)
             .putInt("learnAfter", s.learnAfter)
+            .putBoolean("dailyDigest", s.dailyDigest)
             .apply()
     }
 
@@ -99,6 +101,13 @@ class SecureStore(context: Context) {
         list.forEach { arr.put(it.toJson()) }
         prefs.edit().putString("spamList", arr.toString()).apply()
     }
+
+    // ---- Daily digest ----
+    fun loadDigest(): Triple<String, String, Long> = Triple(
+        prefs.getString("digestText", "") ?: "", prefs.getString("digestDay", "") ?: "", prefs.getLong("digestAt", 0L)
+    )
+    fun saveDigest(text: String, day: String, at: Long) =
+        prefs.edit().putString("digestText", text).putString("digestDay", day).putLong("digestAt", at).apply()
 
     fun lastRefresh(): Long = prefs.getLong("lastRefresh", 0L)
 }
