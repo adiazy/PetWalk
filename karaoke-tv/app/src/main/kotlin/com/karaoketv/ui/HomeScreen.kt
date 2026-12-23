@@ -201,7 +201,7 @@ private fun FolderEditor(vm: KaraokeViewModel, onDone: () -> Unit) {
     var appDataFolder by remember { mutableStateOf(current.appDataFolder) }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Network folder (Windows share or NAS)", style = MaterialTheme.typography.titleMedium)
-        TvTextField(path, { path = it }, """\\192.168.1.99\Public\Shared Music""", Modifier.fillMaxWidth())
+        TvTextField(path, { path = it }, NetworkFolder.DEFAULT_PATH, Modifier.fillMaxWidth())
         Text(
             "Leave the login empty for public/guest shares. Use DOMAIN\\user if needed.",
             style = MaterialTheme.typography.bodySmall,

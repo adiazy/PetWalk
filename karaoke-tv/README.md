@@ -6,7 +6,7 @@ An Android TV karaoke app: plays your music with time-synced, highlighted lyrics
 
 | Source | What it gives you |
 | --- | --- |
-| **My music → network folder**: a Windows share or NAS, default `\\192.168.1.99\Public\Shared Music` (subfolders included) | Audio streamed straight from the share, plus `.lrc` lyrics next to each song |
+| **My music → network folder**: a Windows share or NAS, default `\\192.168.12.127\Public\Shared Music` (subfolders included) | Audio streamed straight from the share, plus `.lrc` lyrics next to each song |
 | **My music → this TV**: songs on the TV's storage and USB drives | Audio + lyrics |
 | **Sidecar `.lrc` files**: `Song.mp3` + `Song.lrc` in the same folder | Synced lyrics, offline |
 | **[LRCLIB](https://lrclib.net)**: free, open lyrics database, no API key | Synced lyrics for millions of songs, looked up when a song plays (nothing is saved) |
@@ -26,7 +26,7 @@ audio, so they aren't built in. Use lyrics-only mode with them instead.
 
 ## Network music folder
 
-**My music** scans `\\192.168.1.99\Public\Shared Music` by default. Use **Change folder** to set another
+**My music** scans `\\192.168.12.127\Public\Shared Music` by default. Use **Change folder** to set another
 path (`\\server\share\folder` or `smb://server/share/folder`) and, if the share isn't public, a
 username and password (`DOMAIN\user` works too). You can also hide music stored on the TV itself.
 
@@ -57,7 +57,7 @@ username and password (`DOMAIN\user` works too). You can also hide music stored 
   (`Artist\Album\song.mp3` or `Artist\song.mp3`). Tags inside the file correct them once it plays.
 - Album art fills the karaoke screen behind the lyrics: the cover embedded in the file, or
   `cover.jpg` / `folder.jpg` / `front.jpg` in the song's folder. Turn it off in **Look & feel**.
-- Lyrics folder: `\\192.168.1.99\Public\Shared Music\.lrc` (change it under **Change folder**; it must
+- Lyrics folder: `\\192.168.12.127\Public\Shared Music\.lrc` (change it under **Change folder**; it must
   be on the same share). When a song plays, the app looks for `Artist - Title.lrc` (or a file named
   like the audio file, e.g. `01 Song.lrc`) there first, then `Song.lrc` next to the song, then online.
 - Synced lyrics found online are downloaded into that folder as `Artist - Title.lrc`, so next time
@@ -109,8 +109,8 @@ Or open the `karaoke-tv` folder in Android Studio and run it on an **Android TV 
 From the `karaoke-tv` folder in PowerShell:
 
 ```powershell
-.\install-tv.ps1                    # TV at 192.168.1.69
-.\install-tv.ps1 -Tv 192.168.1.50   # another TV
+.\install-tv.ps1                    # TV at 192.168.12.199
+.\install-tv.ps1 -Tv 192.168.12.50  # another TV
 ```
 
 It connects to the TV, builds the app, installs it and opens it, and tells you what to do if a step fails.
