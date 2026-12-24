@@ -104,8 +104,8 @@ Or open the `karaoke-tv` folder in Android Studio and run it on an **Android TV 
 From the `karaoke-tv` folder in PowerShell:
 
 ```powershell
-.\install-tv.ps1                    # TV at 192.168.12.199
-.\install-tv.ps1 -Tv 192.168.12.50  # another TV
+.\install-tv.ps1                    # TV at 192.168.1.69
+.\install-tv.ps1 -Tv 192.168.1.50   # another TV
 ```
 
 It connects to the TV, builds the app, installs it and opens it, and tells you what to do if a step fails.

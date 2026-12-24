@@ -1,8 +1,8 @@
 # Builds Karaoke TV, installs it on the TV over Wi-Fi and opens it.
 # Usage (from the karaoke-tv folder):  .\install-tv.ps1
-#        or for another TV:            .\install-tv.ps1 -Tv 192.168.12.50
+#        or for another TV:            .\install-tv.ps1 -Tv 192.168.1.50
 param(
-    [string]$Tv = "192.168.12.199"
+    [string]$Tv = "192.168.1.69"
 )
 
 $ErrorActionPreference = "Stop"
