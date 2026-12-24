@@ -16,17 +16,9 @@ data class NetworkFolder(
     val backgroundDownloads: Boolean = true,
 ) {
     companion object {
-        const val NAS_HOST = "192.168.12.127"
-        const val DEFAULT_PATH = """\\192.168.12.127\Public\Shared Music"""
-        const val DEFAULT_LYRICS_PATH = """\\192.168.12.127\Public\Shared Music\.lrc"""
-        const val DEFAULT_APP_DATA_PATH = """\\192.168.12.127\Public\Shared Music\.karaoke-tv"""
-
-        /** The NAS's address before the network changed; saved folders on it are moved to [NAS_HOST]. */
-        private const val OLD_NAS_PREFIX = """\\192.168.1.99\"""
-
-        /** Points a folder saved under the NAS's old address at its new one; anything else is kept. */
-        fun moveFromOldNas(path: String): String =
-            if (path.startsWith(OLD_NAS_PREFIX)) """\\$NAS_HOST\""" + path.removePrefix(OLD_NAS_PREFIX) else path
+        const val DEFAULT_PATH = """\\192.168.1.99\Public\Shared Music"""
+        const val DEFAULT_LYRICS_PATH = """\\192.168.1.99\Public\Shared Music\.lrc"""
+        const val DEFAULT_APP_DATA_PATH = """\\192.168.1.99\Public\Shared Music\.karaoke-tv"""
     }
 }
 
@@ -34,14 +26,12 @@ class NetworkFolderStore(context: Context) {
     private val prefs = context.getSharedPreferences("library", Context.MODE_PRIVATE)
 
     fun load() = NetworkFolder(
-        path = prefs.getString(KEY_PATH, null)?.let(NetworkFolder::moveFromOldNas) ?: NetworkFolder.DEFAULT_PATH,
+        path = prefs.getString(KEY_PATH, null) ?: NetworkFolder.DEFAULT_PATH,
         username = prefs.getString(KEY_USER, null).orEmpty(),
         password = prefs.getString(KEY_PASSWORD, null).orEmpty(),
         includeDeviceMusic = prefs.getBoolean(KEY_DEVICE, true),
-        lyricsFolder = prefs.getString(KEY_LYRICS_FOLDER, null)?.let(NetworkFolder::moveFromOldNas)
-            ?: NetworkFolder.DEFAULT_LYRICS_PATH,
-        appDataFolder = prefs.getString(KEY_APP_DATA_FOLDER, null)?.let(NetworkFolder::moveFromOldNas)
-            ?: NetworkFolder.DEFAULT_APP_DATA_PATH,
+        lyricsFolder = prefs.getString(KEY_LYRICS_FOLDER, null) ?: NetworkFolder.DEFAULT_LYRICS_PATH,
+        appDataFolder = prefs.getString(KEY_APP_DATA_FOLDER, null) ?: NetworkFolder.DEFAULT_APP_DATA_PATH,
         backgroundDownloads = prefs.getBoolean(KEY_BACKGROUND, true),
     )
 
